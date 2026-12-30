@@ -157,7 +157,8 @@ priv fn app() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, blood_render
     let _ = world.spawn(bundle)
     let _ = scene.add_ecs(mut world, ref.first_mesh, [1.0, 1.0, 1.0, 1.0])
 
-    let r = blood_render.Renderer.open("game", 960u32, 600u32) ?? return 1u8
+    let r = blood_render.Renderer.open("game", 960u32, 600u32) ?? blood_render.Renderer {}
+    if r.handle == 0u64 { return 1u8 }
     defer r.close()
     if !scene.upload(r) { return 1u8 }
 

@@ -318,7 +318,8 @@ bundle.set_bounds(blood_ecs.Bounds.at(pos, blood_math.Vec3.splat(0.5)))
 let _ = world.spawn(bundle)
 let _ = scene.add_ecs(mut world, ref.first_mesh, [1.0, 1.0, 1.0, 1.0])
 
-let r = blood_render.Renderer.open("game", 960u32, 600u32) ?? return 1u8
+let r = blood_render.Renderer.open("game", 960u32, 600u32) ?? blood_render.Renderer {}
+if r.handle == 0u64 { return 1u8 }
 defer r.close()
 if !scene.upload(r) { return 1u8 }
 
@@ -351,7 +352,8 @@ while running {
 ### Headless PNG export (works over SSH / CI)
 
 ```blood
-let r = blood_render.Renderer.open_headless(960u32, 600u32) ?? return 1u8
+let r = blood_render.Renderer.open_headless(960u32, 600u32) ?? blood_render.Renderer {}
+if r.handle == 0u64 { return 1u8 }
 defer r.close()
 _ = scene.upload(r)
 r.set_camera(vp, eye, light_dir, light_color, 2.5, ambient)
@@ -390,7 +392,8 @@ blood_ecs.World.for_each_transform(mut world, { mut t =>
 ```blood
 test "renders something" {
     provide { std.sys.SystemFs, blood_render.RenderSys } {
-        let r = blood_render.Renderer.open_headless(64u32, 64u32) ?? {
+        let r = blood_render.Renderer.open_headless(64u32, 64u32) ?? blood_render.Renderer {}
+        if r.handle == 0u64 {
             std.test.fail_msg("headless renderer unavailable")
             return
         }
