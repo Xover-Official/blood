@@ -1,0 +1,33 @@
+/// Generational entity handles.
+///
+/// An `Entity` is a plain value handle: `index` names a slot in the world's entity
+/// table and `generation` must match the slot's current generation. Despawning
+/// bumps the slot generation before the index returns to the free list, so stale
+/// handles can never alias a recycled entity.
+namespace blood_ecs
+
+@repr(C)
+@derive(Eq, Copy)
+pub struct Entity {
+    pub index: u32 = 0u32,
+    pub generation: u32 = 1u32,
+}
+
+/// A handle that can never be alive in any world (index `u32::MAX` is never allocated).
+pub const Entity.INVALID: Entity = Entity { index: 0xffff_ffffu32, generation: 0u32 }
+
+@inline
+pub fn Entity.new(index: u32, generation: u32) -> Entity {
+    Entity { index, generation }
+}
+
+/// Primitive accessors keep call sites cast-explicit (Blood has no `as`).
+@inline
+pub fn Entity.index_u64(e: Entity) -> u64 {
+    e.index.to_u64()
+}
+
+@inline
+pub fn Entity.generation_u64(e: Entity) -> u64 {
+    e.generation.to_u64()
+}

@@ -1,0 +1,8 @@
+/// `blood_ecs`: a zero-allocation, cache-friendly archetype ECS for games.
+///
+/// - `Entity` — generational `(index, generation)` handle that rejects stale references
+/// - `Transform`, `Velocity`, `Bounds` — built-in components backed by `blood_math`
+/// - `Archetype` — dense typeds columns per component signature, swap-and-pop migration
+/// - `World` — O(1) entity location index, deferred structural command queue, deterministic sync
+/// - `App` — fixed-order system scheduler with `step(dt)` and a frame counter
+namespace blood_ecs

@@ -1,0 +1,195 @@
+/// Dense columnar table for entities sharing one component signature.
+///
+/// Columns are `Vec<T>` arrays aligned by row. A column exists (has rows) only
+/// when its bit is present in `signature`; absent component columns stay empty.
+/// Row removal is swap-and-pop, keeping every column dense for linear loops.
+namespace blood_ecs
+
+pub struct Archetype {
+    pub signature: u32 = 0u32,
+    entities: Vec<Entity> = Vec.new<Entity>(),
+    transforms: Vec<Transform> = Vec.new<Transform>(),
+    velocities: Vec<Velocity> = Vec.new<Velocity>(),
+    bounds: Vec<Bounds> = Vec.new<Bounds>(),
+}
+
+pub fn Archetype.new(signature: u32) -> Archetype {
+    Archetype { signature: signature & COMP_ALL }
+}
+
+pub fn Archetype.entity_count(a: Archetype) -> u64 {
+    a.entities.len()
+}
+
+pub fn Archetype.has_transform(a: Archetype) -> bool {
+    (a.signature & COMP_TRANSFORM) != 0u32
+}
+
+pub fn Archetype.has_velocity(a: Archetype) -> bool {
+    (a.signature & COMP_VELOCITY) != 0u32
+}
+
+pub fn Archetype.has_bounds(a: Archetype) -> bool {
+    (a.signature & COMP_BOUNDS) != 0u32
+}
+
+/// Dense entity handles in row order.
+pub fn Archetype.entities_view(a: Archetype) -> [Entity] {
+    a.entities.view_of()
+}
+
+/// Contiguous transform column (empty when the archetype lacks Transform).
+pub fn Archetype.transforms_view(a: Archetype) -> [Transform] {
+    a.transforms.view_of()
+}
+
+/// Contiguous velocity column (empty when the archetype lacks Velocity).
+pub fn Archetype.velocities_view(a: Archetype) -> [Velocity] {
+    a.velocities.view_of()
+}
+
+/// Contiguous bounds column (empty when the archetype lacks Bounds).
+pub fn Archetype.bounds_view(a: Archetype) -> [Bounds] {
+    a.bounds.view_of()
+}
+
+/// Mutable transform slice for in-place column edits.
+pub fn Archetype.transforms_mut(mut a: Archetype) -> [Transform] {
+    a.transforms.view_of_mut()
+}
+
+/// Mutable velocity slice for in-place column edits.
+pub fn Archetype.velocities_mut(mut a: Archetype) -> [Velocity] {
+    a.velocities.view_of_mut()
+}
+
+/// Mutable bounds slice for in-place column edits.
+pub fn Archetype.bounds_mut(mut a: Archetype) -> [Bounds] {
+    a.bounds.view_of_mut()
+}
+
+pub fn Archetype.entity_at(a: Archetype, row: u64) -> Option<Entity> {
+    if a.entities.get_view(row) is .Some(e) {
+        Option.Some(e.to_owned())
+    } else {
+        Option.None
+    }
+}
+
+pub fn Archetype.transform_at(a: Archetype, row: u64) -> Option<Transform> {
+    if a.transforms.get_view(row) is .Some(t) {
+        Option.Some(t.to_owned())
+    } else {
+        Option.None
+    }
+}
+
+pub fn Archetype.velocity_at(a: Archetype, row: u64) -> Option<Velocity> {
+    if a.velocities.get_view(row) is .Some(v) {
+        Option.Some(v.to_owned())
+    } else {
+        Option.None
+    }
+}
+
+pub fn Archetype.bounds_at(a: Archetype, row: u64) -> Option<Bounds> {
+    if a.bounds.get_view(row) is .Some(b) {
+        Option.Some(b.to_owned())
+    } else {
+        Option.None
+    }
+}
+
+/// Appends one row, pushing only the columns present in the signature.
+pub fn Archetype.push_row(
+    mut a: Archetype,
+    entity: Entity,
+    transform: Transform,
+    velocity: Velocity,
+    bounds: Bounds,
+) -> u64 {
+    let row = a.entities.len()
+    a.entities.push(entity)
+    if (a.signature & COMP_TRANSFORM) != 0u32 {
+        a.transforms.push(transform)
+    }
+    if (a.signature & COMP_VELOCITY) != 0u32 {
+        a.velocities.push(velocity)
+    }
+    if (a.signature & COMP_BOUNDS) != 0u32 {
+        a.bounds.push(bounds)
+    }
+    row
+}
+
+/// Swap-and-pop row removal across every present column (no order preservation).
+pub fn Archetype.swap_pop_row(mut a: Archetype, row: u64) {
+    let last = a.entities.len() - 1u64
+    a.entities.swap(row, last)
+    a.entities.truncate(last)
+    if (a.signature & COMP_TRANSFORM) != 0u32 {
+        a.transforms.swap(row, last)
+        a.transforms.truncate(last)
+    }
+    if (a.signature & COMP_VELOCITY) != 0u32 {
+        a.velocities.swap(row, last)
+        a.velocities.truncate(last)
+    }
+    if (a.signature & COMP_BOUNDS) != 0u32 {
+        a.bounds.swap(row, last)
+        a.bounds.truncate(last)
+    }
+}
+
+pub fn Archetype.set_transform_at(mut a: Archetype, row: u64, value: Transform) -> bool {
+    if row >= a.transforms.len() {
+        return false
+    }
+    let col = a.transforms.view_of_mut()
+    col[row] = value
+    true
+}
+
+pub fn Archetype.set_velocity_at(mut a: Archetype, row: u64, value: Velocity) -> bool {
+    if row >= a.velocities.len() {
+        return false
+    }
+    let col = a.velocities.view_of_mut()
+    col[row] = value
+    true
+}
+
+pub fn Archetype.set_bounds_at(mut a: Archetype, row: u64, value: Bounds) -> bool {
+    if row >= a.bounds.len() {
+        return false
+    }
+    let col = a.bounds.view_of_mut()
+    col[row] = value
+    true
+}
+
+/// Hot movement loop over one contiguous Transform and Velocity column pair.
+pub fn Archetype.integrate_velocity(mut a: Archetype, dt: f32) {
+    if (a.signature & COMP_TRANSFORM) == 0u32 || (a.signature & COMP_VELOCITY) == 0u32 {
+        return
+    }
+    let ts = a.transforms.view_of_mut()
+    let vs = a.velocities.view_of()
+    let n = ts.len()
+    for i in 0..n {
+        ts[i].position = ts[i].position.add(vs[i].linear.scale(dt))
+    }
+}
+
+/// Recompute each world AABB from its Transform position and local half extents.
+pub fn Archetype.update_bounds(mut a: Archetype) {
+    if (a.signature & COMP_TRANSFORM) == 0u32 || (a.signature & COMP_BOUNDS) == 0u32 {
+        return
+    }
+    let ts = a.transforms.view_of()
+    let bs = a.bounds.view_of_mut()
+    let n = ts.len()
+    for i in 0..n {
+        bs[i].aabb = blood_math.Aabb.from_center_half_extents(ts[i].position, bs[i].half_extents)
+    }
+}

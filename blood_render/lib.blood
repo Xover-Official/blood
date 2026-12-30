@@ -1,0 +1,6 @@
+/// `blood_render`: low-overhead 3D renderer over wgpu-native (Vulkan).
+///
+/// - `render.blood`: C ABI bindings (`RenderSys`) and the `Renderer` handle
+/// - `scene.blood`: scene packing and GPU upload (meshes, PBR materials, texture arrays, instances)
+/// - GLB/glTF 2.0 loading lives in the `blood_gltf` package
+namespace blood_render

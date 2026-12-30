@@ -1,0 +1,329 @@
+/// CPU scene description and GPU upload packing for `blood_render`.
+///
+/// A `Scene` gathers one or more GLB models and extra instances, then `Scene.upload`
+/// packs geometry, PBR materials, texture arrays and instance buffers for the C renderer.
+namespace blood_render
+
+/// One triangle-expanded primitive in a scene.
+pub struct SceneMesh {
+    pub vertices: Vec<f32>,
+    pub indices: Vec<u32>,
+    pub material: u64 = 0,
+    pub sphere: [f32; 4] = [0.0, 0.0, 0.0, 0.0],
+}
+
+/// One instance: mesh index, model transform and base-color tint.
+@derive(Copy)
+pub struct SceneInstance {
+    pub mesh: u64 = 0,
+    pub model: blood_math.Mat4 = blood_math.Mat4.IDENTITY,
+    pub tint: [f32; 4] = [1.0, 1.0, 1.0, 1.0],
+    /// Optional world-space bounding sphere (center xyz, radius). When `.None`, the mesh's
+    /// local sphere is transformed by `model`.
+    pub sphere: Option<[f32; 4]> = .None,
+}
+
+/// Mesh and instance ranges added by one `Scene.add_model` call.
+@derive(Eq, Show, Copy)
+pub struct ModelRef {
+    pub first_mesh: u64,
+    pub mesh_count: u64,
+    pub first_instance: u64,
+    pub instance_count: u64,
+}
+
+/// Renderable scene on the CPU.
+pub struct Scene {
+    meshes: Vec<SceneMesh> = [],
+    materials: Vec<blood_gltf.GlbMaterial> = [],
+    images: Vec<image.Image> = [],
+    instances: Vec<SceneInstance> = [],
+}
+
+pub fn Scene.new() -> Scene { Scene {} }
+
+pub fn Scene.mesh_count(s: Scene) -> u64 { s.meshes.len() }
+pub fn Scene.instance_count(s: Scene) -> u64 { s.instances.len() }
+pub fn Scene.material_count(s: Scene) -> u64 { s.materials.len() }
+pub fn Scene.image_count(s: Scene) -> u64 { s.images.len() }
+
+/// Returns a copy of one packed scene instance (for inspection/debug).
+pub fn Scene.instance_at(s: Scene, index: u64) -> SceneInstance { s.instances[index] }
+
+fn offset_opt(v: Option<u64>, base: u64) -> Option<u64> {
+    if v is .Some(x) { .Some(x + base) } else { .None }
+}
+
+/// Adds a parsed model and its default scene-node instances. Returns the new ranges.
+pub fn Scene.add_model(mut s: Scene, move m: blood_gltf.GlbModel) -> ModelRef {
+    add_model_impl(mut s, move m, true)
+}
+
+/// Adds a parsed model's meshes, materials and images without its default instances.
+/// Use this when instances come from another source, such as `Scene.add_ecs`.
+pub fn Scene.add_model_geometry(mut s: Scene, move m: blood_gltf.GlbModel) -> ModelRef {
+    add_model_impl(mut s, move m, false)
+}
+
+priv fn add_model_impl(mut s: Scene, move m: blood_gltf.GlbModel, with_defaults: bool) -> ModelRef {
+    let first_mesh = s.meshes.len()
+    let first_material = s.materials.len()
+    let first_image = s.images.len()
+    let first_instance = s.instances.len()
+    let material_total = m.materials.len()
+
+    for img in move m.images {
+        s.images.push(move img)
+    }
+    for mat in m.materials {
+        let mm = blood_gltf.GlbMaterial {
+            base_image: offset_opt(mat.base_image, first_image),
+            normal_image: offset_opt(mat.normal_image, first_image),
+            mr_image: offset_opt(mat.mr_image, first_image),
+            ..mat
+        }
+        s.materials.push(mm)
+    }
+    for mesh in move m.meshes {
+        let material = if mesh.material < material_total { mesh.material + first_material } else { first_material }
+        s.meshes.push(SceneMesh {
+            vertices: move mesh.vertices,
+            indices: move mesh.indices,
+            material,
+            sphere: mesh.sphere,
+        })
+    }
+    if with_defaults {
+        for inst in move m.instances {
+            s.instances.push(SceneInstance {
+                mesh: inst.mesh + first_mesh,
+                model: inst.transform,
+                tint: inst.tint,
+                sphere: .None,
+            })
+        }
+    }
+    ModelRef {
+        first_mesh,
+        mesh_count: s.meshes.len() - first_mesh,
+        first_instance,
+        instance_count: s.instances.len() - first_instance,
+    }
+}
+
+/// Adds one explicit instance of a mesh already in the scene.
+pub fn Scene.add_instance(mut s: Scene, mesh: u64, model: blood_math.Mat4, tint: [f32; 4]) {
+    s.instances.push(SceneInstance { mesh, model, tint, sphere: .None })
+}
+
+/// Builds a model matrix from a `blood_ecs.Transform` (Euler XYZ rotation in radians).
+pub fn transform_matrix(t: blood_ecs.Transform) -> blood_math.Mat4 {
+    if t.rotation.x == 0.0 && t.rotation.y == 0.0 && t.rotation.z == 0.0 {
+        return blood_math.Mat4 {
+            x_axis: blood_math.Vec4.new(t.scale.x, 0.0, 0.0, 0.0),
+            y_axis: blood_math.Vec4.new(0.0, t.scale.y, 0.0, 0.0),
+            z_axis: blood_math.Vec4.new(0.0, 0.0, t.scale.z, 0.0),
+            w_axis: blood_math.Vec4.new(t.position.x, t.position.y, t.position.z, 1.0),
+        }
+    }
+    let rx = blood_math.Mat4.from_rotation_x(t.rotation.x)
+    let ry = blood_math.Mat4.from_rotation_y(t.rotation.y)
+    let rz = blood_math.Mat4.from_rotation_z(t.rotation.z)
+    let rot = blood_math.Mat4.mul(rz, blood_math.Mat4.mul(ry, rx))
+    blood_math.Mat4 {
+        x_axis: rot.x_axis.scale(t.scale.x),
+        y_axis: rot.y_axis.scale(t.scale.y),
+        z_axis: rot.z_axis.scale(t.scale.z),
+        w_axis: blood_math.Vec4.new(t.position.x, t.position.y, t.position.z, 1.0),
+    }
+}
+
+/// Adds one instance for every entity with Transform + Bounds in a `blood_ecs.World`.
+/// The entity's `Transform` becomes the model matrix and its `Bounds` becomes the
+/// GPU frustum-culling sphere (center = position, radius from half extents and scale).
+/// Returns the number of instances added.
+pub fn Scene.add_ecs(mut s: Scene, mut w: blood_ecs.World, mesh: u64, tint: [f32; 4]) -> u64 {
+    let before = s.instances.len()
+    blood_ecs.World.for_each_entity_transform_bounds(mut w, { _, t, b =>
+        let model = transform_matrix(t)
+        let max_s = std.f32.max(t.scale.x.abs(), std.f32.max(t.scale.y.abs(), t.scale.z.abs()))
+        let r = (b.half_extents.x * b.half_extents.x + b.half_extents.y * b.half_extents.y + b.half_extents.z * b.half_extents.z).sqrt() * max_s
+        s.instances.push(SceneInstance {
+            mesh,
+            model,
+            tint,
+            sphere: .Some([t.position.x, t.position.y, t.position.z, r]),
+        })
+    })
+    s.instances.len() - before
+}
+
+fn mat4_cols(m: blood_math.Mat4, mut out: Vec<f32>) {
+    out.push(m.x_axis.x); out.push(m.x_axis.y); out.push(m.x_axis.z); out.push(m.x_axis.w)
+    out.push(m.y_axis.x); out.push(m.y_axis.y); out.push(m.y_axis.z); out.push(m.y_axis.w)
+    out.push(m.z_axis.x); out.push(m.z_axis.y); out.push(m.z_axis.z); out.push(m.z_axis.w)
+    out.push(m.w_axis.x); out.push(m.w_axis.y); out.push(m.w_axis.z); out.push(m.w_axis.w)
+}
+
+fn sphere_world(model: blood_math.Mat4, local: [f32; 4]) -> [f32; 4] {
+    let c = blood_math.Mat4.transform_point3(model, blood_math.Vec3.new(local[0], local[1], local[2]))
+    let sx = blood_math.Vec3.new(model.x_axis.x, model.x_axis.y, model.x_axis.z).length()
+    let sy = blood_math.Vec3.new(model.y_axis.x, model.y_axis.y, model.y_axis.z).length()
+    let sz = blood_math.Vec3.new(model.z_axis.x, model.z_axis.y, model.z_axis.z).length()
+    let scale = std.f32.max(sx, std.f32.max(sy, sz))
+    [c.x, c.y, c.z, local[3] * scale]
+}
+
+// ---------------------------------------------------------------------------
+// Texture array packing
+// ---------------------------------------------------------------------------
+
+/// Unique image ids used by one channel across all materials, in first-use order.
+fn collect_images(s: Scene, kind: u32) -> Vec<u64> {
+    let ids: Vec<u64> = Vec.new<u64>()
+    for mat in s.materials {
+        let img: Option<u64> = match kind {
+            0u32 => mat.base_image,
+            1u32 => mat.normal_image,
+            _ => mat.mr_image,
+        }
+        if img is .Some(id) {
+            if id < s.images.len() && !ids.contains(id) {
+                ids.push(id)
+            }
+        }
+    }
+    ids
+}
+
+/// Layer index of an image id: 0 is the reserved default layer.
+fn layer_for(image_ids: Vec<u64>, id: Option<u64>) -> u32 {
+    if id is .Some(x) {
+        let i: u64 = 0
+        while i < image_ids.len() {
+            if image_ids[i] == x { return (i + 1u64).to_u32() }
+            i += 1u64
+        }
+    }
+    0u32
+}
+
+struct PackedTextures {
+    w: u32,
+    h: u32,
+    layers: u32,
+    pixels: Vec<u8>,
+}
+
+fn pack_texture_array(s: Scene, kind: u32, image_ids: Vec<u64>) -> PackedTextures fails { image.Error } {
+    let d0: u8 = if kind == 0u32 { 255u8 } else if kind == 1u32 { 128u8 } else { 255u8 }
+    let d1: u8 = if kind == 0u32 { 255u8 } else if kind == 1u32 { 128u8 } else { 250u8 }
+    let d2: u8 = if kind == 0u32 { 255u8 } else if kind == 1u32 { 255u8 } else { 0u8 }
+    let d3: u8 = 255u8
+    if image_ids.len() == 0u64 {
+        let px: Vec<u8> = Vec.with_capacity<u8>(4u64)
+        px.push(d0); px.push(d1); px.push(d2); px.push(d3)
+        return PackedTextures { w: 1u32, h: 1u32, layers: 1u32, pixels: px }
+    }
+    // Common layer size = largest image dimension, capped at 512 pixels per side.
+    let max_w: u32 = 1u32
+    let max_h: u32 = 1u32
+    for id in image_ids {
+        let img = s.images[id]
+        if img.w > max_w { max_w = img.w }
+        if img.h > max_h { max_h = img.h }
+    }
+    let w = if max_w > 512u32 { 512u32 } else { max_w }
+    let h = if max_h > 512u32 { 512u32 } else { max_h }
+    let layers = (image_ids.len() + 1u64).to_u32()
+    let pixels: Vec<u8> = Vec.with_capacity<u8>(4u64 * w.to_u64() * h.to_u64() * layers.to_u64())
+    // Layer 0: default.
+    let n_px: u64 = w.to_u64() * h.to_u64()
+    let p: u64 = 0
+    while p < n_px {
+        pixels.push(d0); pixels.push(d1); pixels.push(d2); pixels.push(d3)
+        p += 1u64
+    }
+    for id in image_ids {
+        let img = s.images[id]
+        if img.w == w && img.h == h {
+            pixels.push_bytes(img.pixels.view_of())
+        } else {
+            let resized = try { image.resample(img, w, h, .Bilinear)? } catch { _ => return PackedTextures { w, h, layers: 1u32, pixels: Vec.new<u8>() } }
+            pixels.push_bytes(resized.pixels.view_of())
+        }
+    }
+    PackedTextures { w, h, layers, pixels }
+}
+
+/// Uploads the full scene (geometry, materials, textures, instances) to the renderer.
+/// Fails with `false` if the renderer is invalid or a GPU upload fails.
+pub fn Scene.upload(s: Scene, r: Renderer) -> bool needs { RenderSys } {
+    if r.handle == 0u64 { return false }
+
+    // Geometry buffers.
+    let all_verts: Vec<f32> = Vec.new<f32>()
+    let all_indices: Vec<u32> = Vec.new<u32>()
+    let mesh_first: Vec<u32> = Vec.with_capacity<u32>(s.meshes.len())
+    let mesh_count: Vec<u32> = Vec.with_capacity<u32>(s.meshes.len())
+    let mesh_mat: Vec<u32> = Vec.with_capacity<u32>(s.meshes.len())
+    let mesh_spheres: Vec<f32> = Vec.with_capacity<f32>(s.meshes.len() * 4u64)
+    for mesh in s.meshes {
+        mesh_first.push(all_indices.len().to_u32())
+        mesh_count.push(mesh.indices.len().to_u32())
+        mesh_mat.push(mesh.material.to_u32())
+        mesh_spheres.push(mesh.sphere[0]); mesh_spheres.push(mesh.sphere[1])
+        mesh_spheres.push(mesh.sphere[2]); mesh_spheres.push(mesh.sphere[3])
+        for x in mesh.vertices { all_verts.push(x) }
+        for x in mesh.indices { all_indices.push(x) }
+    }
+    if RenderSys.upload_geometry(r.handle, all_verts.view_of(), all_indices.view_of(),
+                                 mesh_first.view_of(), mesh_count.view_of(), mesh_mat.view_of(),
+                                 mesh_spheres.view_of()) != 0 {
+        return false
+    }
+
+    // Texture arrays: base color (0), normal (1), metallic-roughness (2).
+    let base_ids = collect_images(s, 0u32)
+    let normal_ids = collect_images(s, 1u32)
+    let mr_ids = collect_images(s, 2u32)
+
+    let base_tex = try { pack_texture_array(s, 0u32, base_ids)? } catch { _ => return false }
+    if RenderSys.upload_textures(r.handle, 0u32, base_tex.pixels.view_of(), base_tex.w, base_tex.h, base_tex.layers) != 0 { return false }
+    let normal_tex = try { pack_texture_array(s, 1u32, normal_ids)? } catch { _ => return false }
+    if RenderSys.upload_textures(r.handle, 1u32, normal_tex.pixels.view_of(), normal_tex.w, normal_tex.h, normal_tex.layers) != 0 { return false }
+    let mr_tex = try { pack_texture_array(s, 2u32, mr_ids)? } catch { _ => return false }
+    if RenderSys.upload_textures(r.handle, 2u32, mr_tex.pixels.view_of(), mr_tex.w, mr_tex.h, mr_tex.layers) != 0 { return false }
+
+    // Materials (16 floats + 4 layer indices each).
+    let factors: Vec<f32> = Vec.with_capacity<f32>(s.materials.len() * 16u64)
+    let layers: Vec<u32> = Vec.with_capacity<u32>(s.materials.len() * 4u64)
+    for mat in s.materials {
+        factors.push(mat.base_color[0]); factors.push(mat.base_color[1])
+        factors.push(mat.base_color[2]); factors.push(mat.base_color[3])
+        factors.push(mat.metallic); factors.push(mat.roughness)
+        factors.push(mat.normal_scale); factors.push(mat.occlusion)
+        factors.push(mat.emissive[0]); factors.push(mat.emissive[1]); factors.push(mat.emissive[2]); factors.push(0.0)
+        factors.push(0.0); factors.push(0.0); factors.push(0.0); factors.push(0.0)
+        layers.push(layer_for(base_ids, mat.base_image))
+        layers.push(layer_for(normal_ids, mat.normal_image))
+        layers.push(layer_for(mr_ids, mat.mr_image))
+        layers.push(0u32)
+    }
+    if RenderSys.upload_materials(r.handle, factors.view_of(), layers.view_of()) != 0 { return false }
+
+    // Instances (24 floats + 1 mesh u32 each).
+    let inst_f32: Vec<f32> = Vec.with_capacity<f32>(s.instances.len() * 24u64)
+    let inst_mesh: Vec<u32> = Vec.with_capacity<u32>(s.instances.len())
+    for inst in s.instances {
+        mat4_cols(inst.model, mut inst_f32)
+        inst_f32.push(inst.tint[0]); inst_f32.push(inst.tint[1])
+        inst_f32.push(inst.tint[2]); inst_f32.push(inst.tint[3])
+        let local = if inst.mesh < s.meshes.len() { s.meshes[inst.mesh].sphere } else { [0.0f32, 0.0, 0.0, 0.0] }
+        let world = if inst.sphere is .Some(sp) { sp } else { sphere_world(inst.model, local) }
+        inst_f32.push(world[0]); inst_f32.push(world[1]); inst_f32.push(world[2]); inst_f32.push(world[3])
+        inst_mesh.push(inst.mesh.to_u32())
+    }
+    if RenderSys.upload_instances(r.handle, inst_f32.view_of(), inst_mesh.view_of()) != 0 { return false }
+    true
+}

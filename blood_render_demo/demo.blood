@@ -1,0 +1,140 @@
+/// `blood_render_demo`: instanced GLB grid driven by `blood_ecs` Transform + Bounds.
+namespace blood_render_demo
+
+const WIDTH: u32 = 960u32
+const HEIGHT: u32 = 600u32
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, blood_render.RenderSys } {
+        app() ?? 1u8
+    }
+}
+
+priv fn build_view(eye: blood_math.Vec3, aspect: f32) -> blood_math.Mat4 {
+    let view = blood_math.Mat4.look_at_rh(eye, blood_math.Vec3.new(0.0, 0.0, 0.0), blood_math.Vec3.new(0.0, 1.0, 0.0))
+    let proj = blood_math.Mat4.perspective_rh_zo(0.7853982, aspect, 0.1, 100.0)
+    blood_math.Mat4.mul(proj, view)
+}
+
+priv fn app() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, blood_render.RenderSys }
+    fails { std.sys.IoError, blood_gltf.GlbError, image.Error } {
+    let args = std.os.args()
+    let headless = false
+    let vis_mode = true
+    let out_path = ""
+    let glb_path = "blood_render/assets/cube_pbr.glb"
+    let i = 0u64
+    while i < args.len() {
+        if args[i] == "--headless" {
+            headless = true
+        } else if args[i] == "--forward" {
+            vis_mode = false
+        } else if args[i] == "--out" && i + 1u64 < args.len() {
+            i += 1u64
+            out_path = args[i]
+        } else if args[i] == "--glb" && i + 1u64 < args.len() {
+            i += 1u64
+            glb_path = args[i]
+        }
+        i += 1u64
+    }
+
+    let bytes = std.sys.Fs.read(glb_path)?
+    let model = blood_gltf.load_glb(bytes.view_of())?
+    let scene = blood_render.Scene.new()
+    let model_ref = scene.add_model_geometry(move model)
+
+    // 5x5 grid of cubes. The ECS world is the single source of transforms and bounds.
+    let world = blood_ecs.World.new()
+    let n = 5i32
+    let zi = 0i32
+    while zi < n {
+        let xi = 0i32
+        while xi < n {
+            let px = (xi.to_f32() - 2.0) * 1.6
+            let pz = (zi.to_f32() - 2.0) * 1.6
+            let pos = blood_math.Vec3.new(px, 0.0, pz)
+            let bundle = blood_ecs.SpawnBundle {}
+            bundle.set_transform(blood_ecs.Transform.at(pos))
+            bundle.set_bounds(blood_ecs.Bounds.at(pos, blood_math.Vec3.splat(0.5)))
+            let _ = world.spawn(bundle)
+            xi += 1i32
+        }
+        zi += 1i32
+    }
+    let tint: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+    let _ = scene.add_ecs(mut world, model_ref.first_mesh, tint)
+
+    let eye = blood_math.Vec3.new(7.0, 5.5, 7.5)
+    let light_dir = blood_math.Vec3.new(0.4, 0.8, 0.5)
+    let light_col = blood_math.Vec3.new(1.0, 1.0, 1.0)
+    let ambient = blood_math.Vec3.new(0.15, 0.17, 0.2)
+
+    if headless {
+        let r_opt = blood_render.Renderer.open_headless(WIDTH, HEIGHT)
+        if r_opt is .None {
+            std.sys.Stdio.eprintln("demo: could not open headless renderer")
+            return 1u8
+        }
+        let r: blood_render.Renderer = r_opt ?? blood_render.Renderer {}
+        defer r.close()
+        if !scene.upload(r) {
+            std.sys.Stdio.eprintln("demo: scene upload failed")
+            return 1u8
+        }
+        let aspect = WIDTH.to_f32() / HEIGHT.to_f32()
+        r.set_camera(build_view(eye, aspect), eye, light_dir, light_col, 2.5, ambient)
+        let mode = if vis_mode { blood_render.RenderMode.Visibility } else { blood_render.RenderMode.Forward }
+        if !r.render(mode) {
+            std.sys.Stdio.eprintln("demo: render failed")
+            return 1u8
+        }
+        let (vis, tris) = r.debug_visible()
+        std.sys.Stdio.write_out("demo: mode=${mode} visible_instances=${vis} triangles=${tris}\n")?
+        if out_path.len() > 0u64 {
+            let px = r.read_pixels()
+            let img = image.Image { w: r.width(), h: r.height(), pixels: px }
+            let png = image.png_encode(img)?
+            std.sys.Fs.write(out_path, png)?
+            std.sys.Stdio.write_out("demo: wrote ${out_path}\n")?
+        }
+        return 0u8
+    }
+
+    match blood_render.Renderer.open("blood_render demo", WIDTH, HEIGHT) {
+        .None => {
+            std.sys.Stdio.eprintln("demo: could not open window (is DISPLAY set?)")
+            1u8
+        }
+        .Some(r) => {
+            defer r.close()
+            if !scene.upload(r) {
+                std.sys.Stdio.eprintln("demo: scene upload failed")
+                return 1u8
+            }
+            std.sys.Stdio.write_out("demo: V toggles forward/visibility mode, Esc quits\n")?
+            let running = true
+            while running {
+                let ev = r.poll(16i32)
+                if (ev & blood_render.EVENT_QUIT) != 0i32 { running = false }
+                if (ev & blood_render.EVENT_TOGGLE_MODE) != 0i32 {
+                    vis_mode = !vis_mode
+                    if vis_mode {
+                        std.sys.Stdio.write_out("demo: visibility buffer mode\n")?
+                    } else {
+                        std.sys.Stdio.write_out("demo: forward mode\n")?
+                    }
+                }
+                let w = r.width()
+                let h = r.height()
+                if w > 0u32 && h > 0u32 {
+                    let aspect = w.to_f32() / h.to_f32()
+                    r.set_camera(build_view(eye, aspect), eye, light_dir, light_col, 2.5, ambient)
+                    let mode = if vis_mode { blood_render.RenderMode.Visibility } else { blood_render.RenderMode.Forward }
+                    if !r.render(mode) { running = false }
+                }
+            }
+            0u8
+        }
+    }
+}

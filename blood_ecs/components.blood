@@ -1,0 +1,87 @@
+/// Built-in component types and their bitmask signatures.
+///
+/// Each archetype owns one dense `Vec<Component>` column per bit present in its
+/// signature, so velocity integration and bounds updates walk contiguous columns.
+namespace blood_ecs
+
+pub const COMP_TRANSFORM: u32 = 1u32
+pub const COMP_VELOCITY: u32 = 2u32
+pub const COMP_BOUNDS: u32 = 4u32
+pub const COMP_ALL: u32 = 7u32
+
+/// World-space placement of an entity.
+@repr(C)
+@derive(Eq, Copy)
+pub struct Transform {
+    pub position: blood_math.Vec3 = blood_math.Vec3.ZERO
+    pub rotation: blood_math.Vec3 = blood_math.Vec3.ZERO
+    pub scale: blood_math.Vec3 = blood_math.Vec3.ONE
+}
+
+pub const Transform.IDENTITY: Transform = Transform {
+    position: blood_math.Vec3.ZERO,
+    rotation: blood_math.Vec3.ZERO,
+    scale: blood_math.Vec3.ONE,
+}
+
+@inline
+pub fn Transform.at(position: blood_math.Vec3) -> Transform {
+    Transform { position }
+}
+
+/// Linear velocity integrated into `Transform.position` each step.
+@repr(C)
+@derive(Eq, Copy)
+pub struct Velocity {
+    pub linear: blood_math.Vec3 = blood_math.Vec3.ZERO
+}
+
+@inline
+pub fn Velocity.from_linear(v: blood_math.Vec3) -> Velocity {
+    Velocity { linear: v }
+}
+
+/// Local half extents plus the world-space AABB derived from `Transform.position`.
+@repr(C)
+@derive(Eq, Copy)
+pub struct Bounds {
+    pub aabb: blood_math.Aabb = blood_math.Aabb.EMPTY
+    pub half_extents: blood_math.Vec3 = blood_math.Vec3.splat(0.5)
+}
+
+@inline
+pub fn Bounds.at(center: blood_math.Vec3, half_extents: blood_math.Vec3) -> Bounds {
+    Bounds {
+        aabb: blood_math.Aabb.from_center_half_extents(center, half_extents),
+        half_extents,
+    }
+}
+
+/// Optional component bundle used when spawning. Configure with the `set_*`
+/// helpers, then pass it to `World.spawn`.
+pub struct SpawnBundle {
+    pub signature: u32 = 0u32,
+    pub transform: Transform = Transform {},
+    pub velocity: Velocity = Velocity {},
+    pub bounds: Bounds = Bounds {},
+}
+
+@inline
+pub fn SpawnBundle.new() -> SpawnBundle {
+    SpawnBundle {}
+}
+
+pub fn SpawnBundle.set_transform(mut b: SpawnBundle, value: Transform) {
+    b.signature = b.signature | COMP_TRANSFORM
+    b.transform = value
+}
+
+pub fn SpawnBundle.set_velocity(mut b: SpawnBundle, value: Velocity) {
+    b.signature = b.signature | COMP_VELOCITY
+    b.velocity = value
+}
+
+pub fn SpawnBundle.set_bounds(mut b: SpawnBundle, value: Bounds) {
+    b.signature = b.signature | COMP_BOUNDS
+    b.bounds = value
+}

@@ -1,0 +1,331 @@
+/// Bounding volumes for camera culling: `Plane`, `Aabb` and `Frustum`.
+///
+/// All types are tightly packed `@repr(C)` value types with no heap allocation. An `Aabb`
+/// stores closed bounds `[min, max]` and defaults to `Aabb.EMPTY`; a `Frustum` stores six
+/// inward-facing unit planes (`normal . p + d >= 0` means inside).
+namespace blood_math
+
+/// A half-space `normal . p + d >= 0`. A unit `normal` makes `d` a signed distance offset.
+@repr(C)
+@derive(Eq, Copy)
+pub struct Plane {
+    pub normal: Vec3 = Vec3.ZERO
+    pub d: f32 = 0.0
+}
+
+@inline
+pub fn Plane.new(normal: Vec3, d: f32) -> Plane { Plane { normal, d } }
+
+/// Normalizes `normal` to unit length and scales `d` by the same factor. A zero or
+/// non-finite plane normal/offset yields the degenerate plane `(0, 0, 0) + 0`.
+pub fn Plane.normalized(p: Plane) -> Plane {
+    if !p.normal.is_finite() || !std.f32.is_finite(p.d) { return Plane {} }
+    let len = p.normal.length()
+    if !(len > 0.0) || !std.f32.is_finite(len) { return Plane {} }
+    let n = p.normal.try_normalize() ?? Vec3.ZERO
+    let d = p.d / len
+    if !std.f32.is_finite(d) { return Plane {} }
+    Plane { normal: n, d }
+}
+
+/// Signed distance to the plane (only a true distance when `normal` is unit length).
+@inline
+pub fn Plane.signed_distance(p: Plane, point: Vec3) -> f32 {
+    p.normal.dot(point) + p.d
+}
+
+/// Flips the half-space (`normal . p + d >= 0` becomes `-normal . p - d >= 0`).
+@inline
+pub fn Plane.flipped(p: Plane) -> Plane { Plane { normal: p.normal.neg(), d: -p.d } }
+
+/// A 32-bit axis-aligned bounding box (24 bytes, `@repr(C)`).
+///
+/// Bounds are closed on each axis. Defaults to [[Aabb.EMPTY]] (`min = +inf`, `max = -inf`),
+/// so an empty box expanded by a finite point becomes the single-point box `[p, p]`.
+@repr(C)
+@derive(Eq, Copy)
+pub struct Aabb {
+    pub min: Vec3 = Vec3 { x: std.f32.INFINITY, y: std.f32.INFINITY, z: std.f32.INFINITY }
+    pub max: Vec3 = Vec3 { x: std.f32.NEG_INFINITY, y: std.f32.NEG_INFINITY, z: std.f32.NEG_INFINITY }
+}
+
+pub const Aabb.EMPTY: Aabb = Aabb {
+    min: Vec3 { x: std.f32.INFINITY, y: std.f32.INFINITY, z: std.f32.INFINITY }
+    max: Vec3 { x: std.f32.NEG_INFINITY, y: std.f32.NEG_INFINITY, z: std.f32.NEG_INFINITY }
+}
+
+@inline
+pub fn Aabb.new(min: Vec3, max: Vec3) -> Aabb { Aabb { min, max } }
+
+/// Box from center and full side lengths (`extents`), e.g. `center ± extents * 0.5`.
+@inline
+pub fn Aabb.from_center_extents(center: Vec3, extents: Vec3) -> Aabb {
+    let h = extents.scale(0.5)
+    Aabb { min: center.sub(h), max: center.add(h) }
+}
+
+@inline
+pub fn Aabb.from_center_half_extents(center: Vec3, half_extents: Vec3) -> Aabb {
+    Aabb { min: center.sub(half_extents), max: center.add(half_extents) }
+}
+
+/// Smallest box containing every point in `points` (an empty slice yields `Aabb.EMPTY`).
+pub fn Aabb.from_points(points: [Vec3]) -> Aabb {
+    let b: Aabb = Aabb.EMPTY
+    for p in points {
+        b = b.expand(p)
+    }
+    b
+}
+
+@inline(always)
+pub fn Aabb.is_finite(b: Aabb) -> bool { b.min.is_finite() && b.max.is_finite() }
+
+/// True when `b` contains no points (inverted on any axis or containing `NaN`).
+@inline(always)
+pub fn Aabb.is_empty(b: Aabb) -> bool {
+    !(b.min.x <= b.max.x && b.min.y <= b.max.y && b.min.z <= b.max.z)
+}
+
+/// Smallest box containing `b` and point `p`. Non-finite points leave `b` unchanged.
+@inline
+pub fn Aabb.expand(b: Aabb, p: Vec3) -> Aabb {
+    if !p.is_finite() { return b }
+    if b.is_empty() { return Aabb { min: p, max: p } }
+    Aabb {
+        min: Vec3 { x: std.f32.min(b.min.x, p.x), y: std.f32.min(b.min.y, p.y), z: std.f32.min(b.min.z, p.z) },
+        max: Vec3 { x: std.f32.max(b.max.x, p.x), y: std.f32.max(b.max.y, p.y), z: std.f32.max(b.max.z, p.z) },
+    }
+}
+
+/// Smallest box containing both `a` and `b` (either may be empty).
+@inline
+pub fn Aabb.union(a: Aabb, b: Aabb) -> Aabb {
+    Aabb { min: a.min.min(b.min), max: a.max.max(b.max) }
+}
+
+/// Closed containment of point `p`; `false` for an empty box or `NaN`.
+@inline(always)
+pub fn Aabb.contains(b: Aabb, p: Vec3) -> bool {
+    p.x >= b.min.x && p.x <= b.max.x &&
+        p.y >= b.min.y && p.y <= b.max.y &&
+        p.z >= b.min.z && p.z <= b.max.z
+}
+
+/// Closed containment of box `inner` inside `outer`.
+@inline(always)
+pub fn Aabb.contains_box(outer: Aabb, inner: Aabb) -> bool {
+    !inner.is_empty() && !outer.is_empty() &&
+        inner.min.x >= outer.min.x && inner.max.x <= outer.max.x &&
+        inner.min.y >= outer.min.y && inner.max.y <= outer.max.y &&
+        inner.min.z >= outer.min.z && inner.max.z <= outer.max.z
+}
+
+/// True when closed boxes `a` and `b` overlap or touch.
+@inline(always)
+pub fn Aabb.intersects(a: Aabb, b: Aabb) -> bool {
+    !a.is_empty() && !b.is_empty() &&
+        a.min.x <= b.max.x && a.max.x >= b.min.x &&
+        a.min.y <= b.max.y && a.max.y >= b.min.y &&
+        a.min.z <= b.max.z && a.max.z >= b.min.z
+}
+
+/// Midpoint of `b`, or `Vec3.ZERO` when `b` is empty or non-finite.
+@inline
+pub fn Aabb.center(b: Aabb) -> Vec3 {
+    if b.is_empty() || !b.is_finite() { return Vec3.ZERO }
+    Vec3 {
+        x: ((b.min.x.to_f64() + b.max.x.to_f64()) * 0.5).to_f32(),
+        y: ((b.min.y.to_f64() + b.max.y.to_f64()) * 0.5).to_f32(),
+        z: ((b.min.z.to_f64() + b.max.z.to_f64()) * 0.5).to_f32(),
+    }
+}
+
+/// Full side lengths `max - min`, or `Vec3.ZERO` when `b` is empty or non-finite.
+@inline
+pub fn Aabb.extents(b: Aabb) -> Vec3 {
+    if b.is_empty() || !b.is_finite() { return Vec3.ZERO }
+    b.max.sub(b.min)
+}
+
+/// Half side lengths `(max - min) * 0.5`, or `Vec3.ZERO` when `b` is empty or non-finite.
+@inline
+pub fn Aabb.half_extents(b: Aabb) -> Vec3 {
+    if b.is_empty() || !b.is_finite() { return Vec3.ZERO }
+    b.max.sub(b.min).scale(0.5)
+}
+
+/// Product of the full side lengths (`0` for an empty or zero-thickness box).
+@inline
+pub fn Aabb.volume(b: Aabb) -> f32 {
+    let e = b.extents()
+    e.x * e.y * e.z
+}
+
+/// Transforms `b` by an affine matrix `m`: the new box is the tight AABB around the
+/// transformed corners, computed from center/half-extents without enumerating corners.
+pub fn Aabb.transformed(b: Aabb, m: Mat4) -> Aabb {
+    if b.is_empty() || !b.is_finite() || !m.is_finite() { return Aabb.EMPTY }
+    let c = b.center()
+    let h = b.half_extents()
+    let nc = m.transform_point3(c)
+    let nh = Vec3 {
+        x: m.x_axis.x.abs() * h.x + m.y_axis.x.abs() * h.y + m.z_axis.x.abs() * h.z,
+        y: m.x_axis.y.abs() * h.x + m.y_axis.y.abs() * h.y + m.z_axis.y.abs() * h.z,
+        z: m.x_axis.z.abs() * h.x + m.y_axis.z.abs() * h.y + m.z_axis.z.abs() * h.z,
+    }
+    Aabb { min: nc.sub(nh), max: nc.add(nh) }
+}
+
+/// Six inward-facing, unit-length view-frustum planes (96 bytes, `@repr(C)`).
+/// A point is inside when `plane.signed_distance(p) >= 0` for every plane.
+/// Move-only (not `Copy`): six planes total 96 bytes, above the 64-byte copy lint limit.
+@repr(C)
+@derive(Eq)
+pub struct Frustum {
+    pub left: Plane = Plane {}
+    pub right: Plane = Plane {}
+    pub bottom: Plane = Plane {}
+    pub top: Plane = Plane {}
+    pub near: Plane = Plane {}
+    pub far: Plane = Plane {}
+}
+
+@inline
+priv fn plane_from_coeff(c: Vec4) -> Plane {
+    Plane.normalized(Plane { normal: Vec3 { x: c.x, y: c.y, z: c.z }, d: c.w })
+}
+
+/// A plane with a zero/non-finite normal or non-finite offset cannot bound anything.
+/// Treating it as invalid makes the default `Frustum {}` reject every query instead of
+/// accepting every point (which the bare `0 >= 0` half-space test would do).
+@inline(always)
+priv fn plane_invalid(p: Plane) -> bool {
+    !p.normal.is_finite() || !std.f32.is_finite(p.d) || !(p.normal.length_sq() > 0.0)
+}
+
+/// Extracts a normalized frustum from a column-major view-projection matrix using the
+/// Gribb-Hartmann plane extraction. Clip depth is `[0, 1]` (Vulkan, WebGPU, Metal, D3D12);
+/// for OpenGL `[-1, 1]` depth use [[Frustum.from_view_projection_no]].
+///
+/// Plane rows (inside `m * v := clip`): left = `w + x`, right = `w - x`, bottom = `w + y`,
+/// top = `w - y`, near = `z`, far = `w - z`.
+pub fn Frustum.from_view_projection(m: Mat4) -> Frustum {
+    let r0 = m.row(0)
+    let r1 = m.row(1)
+    let r2 = m.row(2)
+    let r3 = m.row(3)
+    Frustum {
+        left: plane_from_coeff(r3.add(r0)),
+        right: plane_from_coeff(r3.sub(r0)),
+        bottom: plane_from_coeff(r3.add(r1)),
+        top: plane_from_coeff(r3.sub(r1)),
+        near: plane_from_coeff(r2),
+        far: plane_from_coeff(r3.sub(r2)),
+    }
+}
+
+/// Like [[Frustum.from_view_projection]] but for OpenGL clip depth `[-1, 1]`
+/// (`near = w + z`, `far = w - z`).
+pub fn Frustum.from_view_projection_no(m: Mat4) -> Frustum {
+    let r0 = m.row(0)
+    let r1 = m.row(1)
+    let r2 = m.row(2)
+    let r3 = m.row(3)
+    Frustum {
+        left: plane_from_coeff(r3.add(r0)),
+        right: plane_from_coeff(r3.sub(r0)),
+        bottom: plane_from_coeff(r3.add(r1)),
+        top: plane_from_coeff(r3.sub(r1)),
+        near: plane_from_coeff(r3.add(r2)),
+        far: plane_from_coeff(r3.sub(r2)),
+    }
+}
+
+/// The six planes in `[left, right, bottom, top, near, far]` order.
+@inline
+pub fn Frustum.planes(f: Frustum) -> [Plane; 6] {
+    [f.left, f.right, f.bottom, f.top, f.near, f.far]
+}
+
+/// True when every frustum plane has a finite unit normal and a finite offset.
+@inline
+pub fn Frustum.is_finite(f: Frustum) -> bool {
+    let ps = f.planes()
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let p = ps[i]
+        if !p.normal.is_finite() || !std.f32.is_finite(p.d) { return false }
+        if (p.normal.length_sq() - 1.0).abs() > 1.0e-3 { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// True when `p` lies inside or on every plane (inclusive boundary). A degenerate plane
+/// (`plane_invalid`) makes the result false.
+pub fn Frustum.contains_point(f: Frustum, p: Vec3) -> bool {
+    let ps = f.planes()
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let pl = ps[i]
+        if plane_invalid(pl) || pl.signed_distance(p) < 0.0 { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Conservative sphere test: true when `sphere(center, radius)` is not entirely outside any
+/// plane. Never produces false negatives for `radius >= 0`; a negative radius returns false.
+pub fn Frustum.intersects_sphere(f: Frustum, center: Vec3, radius: f32) -> bool {
+    if !(radius >= 0.0) || !std.f32.is_finite(radius) { return false }
+    let ps = f.planes()
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let pl = ps[i]
+        if plane_invalid(pl) || pl.signed_distance(center) < -radius { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Conservative AABB test using the positive-vertex ("farthest corner") rejection test: an
+/// empty or non-finite box returns false; boxes that touch the boundary count as intersecting.
+/// No false negatives for finite boxes (it may return true for a box outside the frustum but
+/// near a corner/edge).
+pub fn Frustum.intersects_aabb(f: Frustum, b: Aabb) -> bool {
+    if b.is_empty() || !b.is_finite() { return false }
+    let ps = f.planes()
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let p = ps[i]
+        if plane_invalid(p) { return false }
+        let px = if p.normal.x >= 0.0 { b.max.x } else { b.min.x }
+        let py = if p.normal.y >= 0.0 { b.max.y } else { b.min.y }
+        let pz = if p.normal.z >= 0.0 { b.max.z } else { b.min.z }
+        if p.normal.x * px + p.normal.y * py + p.normal.z * pz + p.d < 0.0 { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Strict containment: true when all eight corners of `b` are inside every plane.
+/// Avoids false positives of [[Frustum.intersects_aabb]] at the cost of eight corner tests.
+pub fn Frustum.contains_aabb(f: Frustum, b: Aabb) -> bool {
+    if b.is_empty() || !b.is_finite() { return false }
+    let ps = f.planes()
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let p = ps[i]
+        if plane_invalid(p) { return false }
+        let nx = p.normal.x
+        let ny = p.normal.y
+        let nz = p.normal.z
+        let x = if nx >= 0.0 { b.min.x } else { b.max.x }
+        let y = if ny >= 0.0 { b.min.y } else { b.max.y }
+        let z = if nz >= 0.0 { b.min.z } else { b.max.z }
+        if nx * x + ny * y + nz * z + p.d < 0.0 { return false }
+        i += 1u64
+    }
+    true
+}

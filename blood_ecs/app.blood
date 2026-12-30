@@ -1,0 +1,43 @@
+/// Deterministic fixed-order scheduler.
+namespace blood_ecs
+
+@derive(Copy)
+priv struct SystemEntry {
+    priv run: fn(mut World, f32) -> (),
+}
+
+/// Owns a world and an ordered list of systems. `step(dt)` runs systems in
+/// registration order, syncing deferred structural mutations after each one.
+pub struct App {
+    pub world: World = World {},
+    priv systems: Vec<SystemEntry> = Vec.new<SystemEntry>(),
+}
+
+pub fn App.new() -> App {
+    App {}
+}
+
+/// Registers a system; execution order is exactly registration order.
+pub fn App.add_system(mut app: App, run: fn(mut World, f32) -> ()) {
+    app.systems.push(SystemEntry { run })
+}
+
+pub fn App.system_count(app: App) -> u64 {
+    app.systems.len()
+}
+
+/// Number of completed steps.
+pub fn App.frame(app: App) -> u64 {
+    app.world.frame
+}
+
+/// Runs every registered system once in fixed order, syncing after each one,
+/// then advances the frame counter.
+pub fn App.step(mut app: App, dt: f32) {
+    let n = app.systems.len()
+    for i in 0..n {
+        let run = app.systems[i].run
+        app.world.run_system(run, dt)
+    }
+    app.world.frame += 1u64
+}

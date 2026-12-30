@@ -1,0 +1,14 @@
+/// `blood_gltf`: pure-Blood glTF 2.0 binary (`.glb`) asset loader.
+///
+/// Parses meshes (triangle-expanded), PBR materials, decoded textures, scene-node instances,
+/// skins and animation channels. No native code: uses `std.json`, `image` and `blood_math`.
+Package {
+    name: "blood_gltf"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "image", source: .Blood }
+        Dep { name: "blood_math", source: .Path { path: "../blood_math" } }
+    ]
+}

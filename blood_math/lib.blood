@@ -1,0 +1,11 @@
+/// `blood_math`: a zero-allocation, SIMD-friendly 3D math foundation for games.
+///
+/// - `Vec2`, `Vec3`, `Vec4` — tightly packed `@repr(C)` f32 vectors (`vec.blood`)
+/// - `Mat4` — column-major 4x4 matrix with SIMD `mul_vec4`, projections and inverse (`mat4.blood`)
+/// - `Quat` — Hamilton rotations, slerp/nlerp, matrix conversion (`quat.blood`)
+/// - `Aabb`, `Plane`, `Frustum` — bounding volumes and camera culling (`shape.blood`)
+///
+/// Right-handed, `+Y` up, `-Z` forward. Angles are radians. Column vectors multiply on the
+/// right (`a.mul(b)` applies `b` first). Clip-space depth defaults to `[0, 1]` (Vulkan,
+/// WebGPU, Metal, D3D12).
+namespace blood_math

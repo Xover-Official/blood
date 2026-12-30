@@ -1,0 +1,164 @@
+/// `blood_render`: low-overhead 3D renderer over wgpu-native (Vulkan).
+///
+/// - `glb.blood`: pure-Blood glTF 2.0 binary (`.glb`) parser and PBR texture decode
+/// - `scene.blood`: scene packing and GPU upload (meshes, PBR materials, texture arrays, instances)
+/// - `render.blood`: C ABI bindings (`RenderSys`) and the `Renderer` handle
+namespace blood_render
+
+/// C ABI implemented by `render.c` (wgpu-native v29 over Vulkan).
+extern service RenderSys {
+    fn open(width: u32, height: u32, headless: i32, title: [u8]) -> u64 = "blood_render_open";
+    fn close(handle: u64) -> () = "blood_render_close";
+    fn resize(handle: u64, width: u32, height: u32) -> i32 = "blood_render_resize";
+    fn poll(handle: u64, wait_ms: i32) -> i32 = "blood_render_poll";
+    fn upload_geometry(
+        handle: u64,
+        verts: [f32],
+        indices: [u32],
+        first: [u32],
+        count: [u32],
+        material: [u32],
+        spheres: [f32],
+    ) -> i32 = "blood_render_upload_geometry";
+    fn upload_materials(handle: u64, factors: [f32], layers: [u32]) -> i32 = "blood_render_upload_materials";
+    fn upload_textures(
+        handle: u64,
+        kind: u32,
+        rgba: [u8],
+        width: u32,
+        height: u32,
+        layers: u32,
+    ) -> i32 = "blood_render_upload_textures";
+    fn upload_instances(handle: u64, instances: [f32], mesh: [u32]) -> i32 = "blood_render_upload_instances";
+    fn set_camera(
+        handle: u64,
+        view_proj: [f32],
+        eye: [f32],
+        light_dir: [f32],
+        light_color: [f32],
+        ambient: [f32],
+    ) -> () = "blood_render_set_camera";
+    fn render(handle: u64, mode: u32) -> i32 = "blood_render_render";
+    fn read_pixels(handle: u64, out: [u8]) -> i32 = "blood_render_read_pixels";
+    fn width(handle: u64) -> u32 = "blood_render_width";
+    fn height(handle: u64) -> u32 = "blood_render_height";
+    fn debug_visible(handle: u64, mut out_triangles: u32) -> u32 = "blood_render_debug_visible";
+}
+
+/// Render path selection.
+@derive(Eq, Show, Copy)
+pub enum RenderMode {
+    /// Phase A: instanced forward PBR draws with one directional light.
+    Forward,
+    /// Phase B: compute frustum culling + indirect draws + visibility buffer resolve.
+    Visibility,
+}
+
+/// Window/event bits returned by `Renderer.poll`.
+pub const EVENT_QUIT: i32 = 1i32
+/// The user pressed `V`: toggle between forward and visibility-buffer mode.
+pub const EVENT_TOGGLE_MODE: i32 = 2i32
+/// The window changed size (the surface is already reconfigured).
+pub const EVENT_RESIZE: i32 = 4i32
+
+/// Opaque GPU renderer + window handle.
+@derive(Copy)
+pub struct Renderer {
+    pub handle: u64 = 0u64,
+}
+
+/// Opens a native window (X11/XCB) with a Vulkan surface.
+pub fn Renderer.open(title: str, width: u32, height: u32) -> Option<Renderer> needs { RenderSys } {
+    let tb = std.bytes.of_str(title)
+    let h = RenderSys.open(width, height, 0i32, tb.view_of())
+    if h == 0u64 { .None } else { .Some(Renderer { handle: h }) }
+}
+
+/// Opens an offscreen renderer with no window or swapchain (for tests and image export).
+pub fn Renderer.open_headless(width: u32, height: u32) -> Option<Renderer> needs { RenderSys } {
+    let h = RenderSys.open(width, height, 1i32, [104u8, 101u8, 97u8, 100u8, 108u8, 101u8, 115u8, 115u8])
+    if h == 0u64 { .None } else { .Some(Renderer { handle: h }) }
+}
+
+/// Releases all GPU resources and closes the window.
+pub fn Renderer.close(r: Renderer) needs { RenderSys } {
+    if r.handle != 0u64 { RenderSys.close(r.handle) }
+}
+
+/// Resizes the offscreen target (headless) or reconfigures the surface (windowed).
+pub fn Renderer.resize(r: Renderer, width: u32, height: u32) -> bool needs { RenderSys } {
+    RenderSys.resize(r.handle, width, height) == 0i32
+}
+
+/// Polls window events, waiting up to `wait_ms` milliseconds for input.
+pub fn Renderer.poll(r: Renderer, wait_ms: i32) -> i32 needs { RenderSys } {
+    RenderSys.poll(r.handle, wait_ms)
+}
+
+pub fn Renderer.width(r: Renderer) -> u32 needs { RenderSys } { RenderSys.width(r.handle) }
+pub fn Renderer.height(r: Renderer) -> u32 needs { RenderSys } { RenderSys.height(r.handle) }
+
+fn mat4_to_f32(m: blood_math.Mat4, mut out: Vec<f32>) {
+    out.push(m.x_axis.x); out.push(m.x_axis.y); out.push(m.x_axis.z); out.push(m.x_axis.w)
+    out.push(m.y_axis.x); out.push(m.y_axis.y); out.push(m.y_axis.z); out.push(m.y_axis.w)
+    out.push(m.z_axis.x); out.push(m.z_axis.y); out.push(m.z_axis.z); out.push(m.z_axis.w)
+    out.push(m.w_axis.x); out.push(m.w_axis.y); out.push(m.w_axis.z); out.push(m.w_axis.w)
+}
+
+/// Sets the camera, directional light and ambient term for the next frames.
+///
+/// `view_proj` is the column-major view-projection matrix (WebGPU clip depth 0..1).
+/// `light_dir` points from the scene toward the light and does not need to be normalized.
+pub fn Renderer.set_camera(
+    r: Renderer,
+    view_proj: blood_math.Mat4,
+    eye: blood_math.Vec3,
+    light_dir: blood_math.Vec3,
+    light_color: blood_math.Vec3,
+    intensity: f32,
+    ambient: blood_math.Vec3,
+) needs { RenderSys } {
+    if r.handle == 0u64 { return }
+    let vp: Vec<f32> = Vec.with_capacity<f32>(16u64)
+    mat4_to_f32(view_proj, mut vp)
+    let eye_v: Vec<f32> = Vec.with_capacity<f32>(3u64)
+    eye_v.push(eye.x); eye_v.push(eye.y); eye_v.push(eye.z)
+    let ld: Vec<f32> = Vec.with_capacity<f32>(3u64)
+    let dl = light_dir.length()
+    let inv = if dl > 1.0e-6 { 1.0 / dl } else { 0.0 }
+    ld.push(light_dir.x * inv); ld.push(light_dir.y * inv); ld.push(light_dir.z * inv)
+    let lc: Vec<f32> = Vec.with_capacity<f32>(4u64)
+    lc.push(light_color.x); lc.push(light_color.y); lc.push(light_color.z); lc.push(intensity)
+    let amb: Vec<f32> = Vec.with_capacity<f32>(3u64)
+    amb.push(ambient.x); amb.push(ambient.y); amb.push(ambient.z)
+    RenderSys.set_camera(r.handle, vp.view_of(), eye_v.view_of(), ld.view_of(), lc.view_of(), amb.view_of())
+}
+
+/// Renders one frame in the selected mode. Windowed renderers present to the swapchain.
+pub fn Renderer.render(r: Renderer, mode: RenderMode) -> bool needs { RenderSys } {
+    let m: u32 = match mode {
+        .Forward => 0u32,
+        .Visibility => 1u32,
+    }
+    RenderSys.render(r.handle, m) == 0i32
+}
+
+/// Reads back the headless render target as tightly packed RGBA8 pixels (width * height * 4).
+pub fn Renderer.read_pixels(r: Renderer) -> Vec<u8> needs { RenderSys } {
+    let w = r.width()
+    let h = r.height()
+    let len = w.to_u64() * h.to_u64() * 4u64
+    let out: Vec<u8> = Vec.filled<u8>(len, 0u8)
+    if len == 0u64 { return out }
+    let n = RenderSys.read_pixels(r.handle, out.slice_mut(0u64, len))
+    if n <= 0i32 { out.clear() }
+    out
+}
+
+/// Debug/test helper: reads back the indirect command buffer of the last Phase B frame.
+/// Returns (visible instances, visible triangles). This stalls the GPU; do not call per frame.
+pub fn Renderer.debug_visible(r: Renderer) -> (u32, u32) needs { RenderSys } {
+    let tris: u32 = 0u32
+    let vis = RenderSys.debug_visible(r.handle, mut tris)
+    (vis, tris)
+}

@@ -1,0 +1,40 @@
+/// `blood_gltf` tests: glTF 2.0 skin and animation parsing.
+namespace blood_gltf.tests
+
+test "rigged glb parses skin joints, inverse bind matrices and animation channels" {
+    provide { std.sys.SystemFs } {
+        let bytes = std.sys.Fs.read("blood_gltf/assets/rigged.glb")?
+        let model = blood_gltf.load_glb(bytes.view_of())?
+        assert model.meshes.len() == 1u64
+        assert model.meshes[0].indices.len() == 36u64
+        assert model.instances.len() == 1u64
+        match model.instances[0].skin {
+            .Some(s) => { assert s == 0u64 }
+            .None => { assert false }
+        }
+        assert model.skins.len() == 1u64
+        let sk = model.skins[0]
+        assert sk.joints.len() == 1u64 && sk.joints[0] == 1u64
+        assert sk.inverse_bind.len() == 16u64
+        assert sk.inverse_bind[0] == 1.0f32 && sk.inverse_bind[1] == 0.0f32
+        match sk.skeleton {
+            .Some(s) => { assert s == 1u64 }
+            .None => { assert false }
+        }
+        assert model.animations.len() == 1u64
+        let anim = model.animations[0]
+        assert anim.name == "bob"
+        assert anim.channels.len() == 1u64
+        let ch = anim.channels[0]
+        match ch.node {
+            .Some(n) => { assert n == 1u64 }
+            .None => { assert false }
+        }
+        assert ch.path == "translation"
+        assert ch.interpolation == "LINEAR"
+        assert ch.times.len() == 2u64
+        assert ch.times[0] == 0.0f32 && ch.times[1] == 1.0f32
+        assert ch.values.len() == 6u64
+        assert ch.values[4] == 1.0f32
+    }
+}

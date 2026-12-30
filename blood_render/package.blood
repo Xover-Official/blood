@@ -1,0 +1,16 @@
+/// `blood_render`: low-overhead 3D renderer over wgpu-native (Vulkan).
+Package {
+    name: "blood_render"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Fs, .Stdio, .Env]
+    ffi: Ffi {
+        symbols: ["blood_render_*"]
+        linux: Link {
+            c_sources: ["render.c"]
+            c_flags: ["-std=c23", "-Wall", "-Wextra"]
+            libs: ["wgpu_native", "xcb", "m"]
+        }
+    }
+    deps: [Dep { name: "image", source: .Blood }, Dep { name: "blood_math", source: .Path { path: "../blood_math" } }, Dep { name: "blood_ecs", source: .Path { path: "../blood_ecs" } }, Dep { name: "blood_gltf", source: .Path { path: "../blood_gltf" } }]
+}

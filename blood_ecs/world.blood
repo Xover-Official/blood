@@ -1,0 +1,796 @@
+/// The archetype world: entity table, archetype tables, O(1) location index,
+/// deferred structural command queue, and deterministic sync.
+namespace blood_ecs
+
+@derive(Copy)
+priv struct Slot {
+    priv generation: u32 = 1u32,
+    priv alive: bool = false,
+    priv placed: bool = false,
+    priv archetype: u32 = 0u32,
+    priv row: u32 = 0u32,
+}
+
+priv enum Command {
+    Spawn {
+        entity: Entity,
+        signature: u32,
+        transform: Transform,
+        velocity: Velocity,
+        bounds: Bounds,
+    },
+    Despawn { entity: Entity },
+    AddTransform { entity: Entity, value: Transform },
+    AddVelocity { entity: Entity, value: Velocity },
+    AddBounds { entity: Entity, value: Bounds },
+    RemoveTransform { entity: Entity },
+    RemoveVelocity { entity: Entity },
+    RemoveBounds { entity: Entity },
+}
+
+/// Deterministic archetype ECS world.
+///
+/// Structural mutations requested while a system runs are queued and applied
+/// in FIFO order by `World.sync`, called automatically at system boundaries.
+/// Outside a system, `spawn`/`despawn`/add/remove apply synchronously.
+pub struct World {
+    pub frame: u64 = 0u64,
+    priv slots: Vec<Slot> = Vec.new<Slot>(),
+    priv free: Vec<u32> = Vec.new<u32>(),
+    priv archetypes: Vec<Archetype> = Vec.new<Archetype>(),
+    priv commands: Vec<Command> = Vec.new<Command>(),
+    priv alive_count: u64 = 0u64,
+    priv in_system: bool = false,
+}
+
+pub fn World.new() -> World {
+    World {}
+}
+
+pub fn World.frame(w: World) -> u64 {
+    w.frame
+}
+
+pub fn World.alive_count(w: World) -> u64 {
+    w.alive_count
+}
+
+pub fn World.pending_commands(w: World) -> u64 {
+    w.commands.len()
+}
+
+pub fn World.in_system(w: World) -> bool {
+    w.in_system
+}
+
+pub fn World.archetype_count(w: World) -> u64 {
+    w.archetypes.len()
+}
+
+pub fn World.archetype_signature(w: World, index: u64) -> Option<u32> {
+    if index < w.archetypes.len() {
+        Option.Some(w.archetypes[index].signature)
+    } else {
+        Option.None
+    }
+}
+
+/// Mutable archetype tables, in deterministic creation order.
+pub fn World.archetypes(mut w: World) -> [Archetype] {
+    w.archetypes.view_of_mut()
+}
+
+/// Read-only archetype tables, in deterministic creation order.
+pub fn World.archetypes_view(w: World) -> [Archetype] {
+    w.archetypes.view_of()
+}
+
+/// Total rows currently stored across every archetype table.
+pub fn World.archived_entity_count(w: World) -> u64 {
+    let total = 0u64
+    let n = w.archetypes.len()
+    for i in 0..n {
+        total += w.archetypes[i].entity_count()
+    }
+    total
+}
+
+pub fn World.is_alive(w: World, entity: Entity) -> bool {
+    let idx = entity.index.to_u64()
+    if idx >= w.slots.len() {
+        return false
+    }
+    let s = w.slots[idx]
+    s.alive && s.generation == entity.generation
+}
+
+/// Returns `(archetype_index, row)` once the entity is materialized in a table.
+pub fn World.location_of(w: World, entity: Entity) -> Option<(u32, u32)> {
+    let idx = entity.index.to_u64()
+    if idx >= w.slots.len() {
+        return Option.None
+    }
+    let s = w.slots[idx]
+    if !s.alive || !s.placed || s.generation != entity.generation {
+        return Option.None
+    }
+    Option.Some((s.archetype, s.row))
+}
+
+/// Component bitmask of a live, materialized entity.
+pub fn World.component_mask(w: World, entity: Entity) -> Option<u32> {
+    let idx = entity.index.to_u64()
+    if idx >= w.slots.len() {
+        return Option.None
+    }
+    let s = w.slots[idx]
+    if !s.alive || !s.placed || s.generation != entity.generation {
+        return Option.None
+    }
+    Option.Some(w.archetypes[s.archetype.to_u64()].signature)
+}
+
+// ---------------------------------------------------------------------------
+// Entity reservation and structural API
+// ---------------------------------------------------------------------------
+
+priv fn World.reserve_entity(mut w: World) -> Entity {
+    if w.free.try_pop() is .Some(index32) {
+        let idx = index32.to_u64()
+        let generation = w.slots[idx].generation
+        w.slots[idx].alive = true
+        w.slots[idx].placed = false
+        w.slots[idx].archetype = 0u32
+        w.slots[idx].row = 0u32
+        w.alive_count += 1u64
+        return Entity { index: index32, generation }
+    }
+    let idx = w.slots.len()
+    let index32 = idx.to_u32()
+    w.slots.push(Slot {
+        generation: 1u32,
+        alive: true,
+        placed: false,
+        archetype: 0u32,
+        row: 0u32,
+    })
+    w.alive_count += 1u64
+    Entity { index: index32, generation: 1u32 }
+}
+
+/// Spawns an entity from a component bundle. Structural creation is queued
+/// during system execution and materialized at the next sync boundary.
+pub fn World.spawn(mut w: World, bundle: SpawnBundle) -> Entity {
+    let entity = w.reserve_entity()
+    let signature = bundle.signature & COMP_ALL
+    w.commands.push(Command.Spawn {
+        entity,
+        signature,
+        transform: bundle.transform,
+        velocity: bundle.velocity,
+        bounds: bundle.bounds,
+    })
+    if !w.in_system {
+        w.sync()
+    }
+    entity
+}
+
+pub fn World.spawn_empty(mut w: World) -> Entity {
+    w.spawn(SpawnBundle {})
+}
+
+pub fn World.spawn_transform(mut w: World, transform: Transform) -> Entity {
+    let bundle = SpawnBundle {}
+    bundle.set_transform(transform)
+    w.spawn(bundle)
+}
+
+pub fn World.spawn_tv(mut w: World, transform: Transform, velocity: Velocity) -> Entity {
+    let bundle = SpawnBundle {}
+    bundle.set_transform(transform)
+    bundle.set_velocity(velocity)
+    w.spawn(bundle)
+}
+
+pub fn World.spawn_tvb(
+    mut w: World,
+    transform: Transform,
+    velocity: Velocity,
+    bounds: Bounds,
+) -> Entity {
+    let bundle = SpawnBundle {}
+    bundle.set_transform(transform)
+    bundle.set_velocity(velocity)
+    bundle.set_bounds(bounds)
+    w.spawn(bundle)
+}
+
+pub fn World.spawn_bounds_only(
+    mut w: World,
+    transform: Transform,
+    bounds: Bounds,
+) -> Entity {
+    let bundle = SpawnBundle {}
+    bundle.set_transform(transform)
+    bundle.set_bounds(bounds)
+    w.spawn(bundle)
+}
+
+/// Despawns a live entity (or queues its removal during a system). Returns
+/// `false` for stale handles, unknown indices, or already-dead entities.
+pub fn World.despawn(mut w: World, entity: Entity) -> bool {
+    if !w.is_alive(entity) {
+        return false
+    }
+    w.commands.push(Command.Despawn { entity })
+    if !w.in_system {
+        w.sync()
+    }
+    true
+}
+
+pub fn World.add_transform(mut w: World, entity: Entity, value: Transform) -> bool {
+    if !w.is_alive(entity) {
+        return false
+    }
+    w.commands.push(Command.AddTransform { entity, value })
+    if !w.in_system {
+        w.sync()
+    }
+    true
+}
+
+pub fn World.add_velocity(mut w: World, entity: Entity, value: Velocity) -> bool {
+    if !w.is_alive(entity) {
+        return false
+    }
+    w.commands.push(Command.AddVelocity { entity, value })
+    if !w.in_system {
+        w.sync()
+    }
+    true
+}
+
+pub fn World.add_bounds(mut w: World, entity: Entity, value: Bounds) -> bool {
+    if !w.is_alive(entity) {
+        return false
+    }
+    w.commands.push(Command.AddBounds { entity, value })
+    if !w.in_system {
+        w.sync()
+    }
+    true
+}
+
+pub fn World.remove_transform(mut w: World, entity: Entity) -> bool {
+    if !w.is_alive(entity) {
+        return false
+    }
+    w.commands.push(Command.RemoveTransform { entity })
+    if !w.in_system {
+        w.sync()
+    }
+    true
+}
+
+pub fn World.remove_velocity(mut w: World, entity: Entity) -> bool {
+    if !w.is_alive(entity) {
+        return false
+    }
+    w.commands.push(Command.RemoveVelocity { entity })
+    if !w.in_system {
+        w.sync()
+    }
+    true
+}
+
+pub fn World.remove_bounds(mut w: World, entity: Entity) -> bool {
+    if !w.is_alive(entity) {
+        return false
+    }
+    w.commands.push(Command.RemoveBounds { entity })
+    if !w.in_system {
+        w.sync()
+    }
+    true
+}
+
+/// Applies every queued structural mutation in FIFO order.
+pub fn World.sync(mut w: World) {
+    while w.commands.len() > 0u64 {
+        if w.commands.try_remove(0u64) is .Some(cmd) {
+            w.apply_command(cmd)
+        }
+    }
+}
+
+/// Runs one deterministic system: structural commands requested by `run` are
+/// deferred until it returns, then flushed before the next system/step.
+pub fn World.run_system(mut w: World, run: fn(mut World, f32) -> (), dt: f32) {
+    w.in_system = true
+    run(mut w, dt)
+    w.in_system = false
+    w.sync()
+}
+
+// ---------------------------------------------------------------------------
+// Component access
+// ---------------------------------------------------------------------------
+
+pub fn World.get_transform(w: World, entity: Entity) -> Option<Transform> {
+    let idx = entity.index.to_u64()
+    if idx >= w.slots.len() {
+        return Option.None
+    }
+    let s = w.slots[idx]
+    if !s.alive || !s.placed || s.generation != entity.generation {
+        return Option.None
+    }
+    w.archetypes[s.archetype.to_u64()].transform_at(s.row.to_u64())
+}
+
+pub fn World.get_velocity(w: World, entity: Entity) -> Option<Velocity> {
+    let idx = entity.index.to_u64()
+    if idx >= w.slots.len() {
+        return Option.None
+    }
+    let s = w.slots[idx]
+    if !s.alive || !s.placed || s.generation != entity.generation {
+        return Option.None
+    }
+    w.archetypes[s.archetype.to_u64()].velocity_at(s.row.to_u64())
+}
+
+pub fn World.get_bounds(w: World, entity: Entity) -> Option<Bounds> {
+    let idx = entity.index.to_u64()
+    if idx >= w.slots.len() {
+        return Option.None
+    }
+    let s = w.slots[idx]
+    if !s.alive || !s.placed || s.generation != entity.generation {
+        return Option.None
+    }
+    w.archetypes[s.archetype.to_u64()].bounds_at(s.row.to_u64())
+}
+
+pub fn World.has_transform(w: World, entity: Entity) -> bool {
+    if w.component_mask(entity) is .Some(mask) {
+        (mask & COMP_TRANSFORM) != 0u32
+    } else {
+        false
+    }
+}
+
+pub fn World.has_velocity(w: World, entity: Entity) -> bool {
+    if w.component_mask(entity) is .Some(mask) {
+        (mask & COMP_VELOCITY) != 0u32
+    } else {
+        false
+    }
+}
+
+pub fn World.has_bounds(w: World, entity: Entity) -> bool {
+    if w.component_mask(entity) is .Some(mask) {
+        (mask & COMP_BOUNDS) != 0u32
+    } else {
+        false
+    }
+}
+
+pub fn World.set_transform(mut w: World, entity: Entity, value: Transform) -> bool {
+    let idx = entity.index.to_u64()
+    if idx >= w.slots.len() {
+        return false
+    }
+    let s = w.slots[idx]
+    if !s.alive || !s.placed || s.generation != entity.generation {
+        return false
+    }
+    let ai = s.archetype.to_u64()
+    if (w.archetypes[ai].signature & COMP_TRANSFORM) == 0u32 {
+        return false
+    }
+    w.archetypes[ai].set_transform_at(s.row.to_u64(), value)
+}
+
+pub fn World.set_velocity(mut w: World, entity: Entity, value: Velocity) -> bool {
+    let idx = entity.index.to_u64()
+    if idx >= w.slots.len() {
+        return false
+    }
+    let s = w.slots[idx]
+    if !s.alive || !s.placed || s.generation != entity.generation {
+        return false
+    }
+    let ai = s.archetype.to_u64()
+    if (w.archetypes[ai].signature & COMP_VELOCITY) == 0u32 {
+        return false
+    }
+    w.archetypes[ai].set_velocity_at(s.row.to_u64(), value)
+}
+
+pub fn World.set_bounds(mut w: World, entity: Entity, value: Bounds) -> bool {
+    let idx = entity.index.to_u64()
+    if idx >= w.slots.len() {
+        return false
+    }
+    let s = w.slots[idx]
+    if !s.alive || !s.placed || s.generation != entity.generation {
+        return false
+    }
+    let ai = s.archetype.to_u64()
+    if (w.archetypes[ai].signature & COMP_BOUNDS) == 0u32 {
+        return false
+    }
+    w.archetypes[ai].set_bounds_at(s.row.to_u64(), value)
+}
+
+// ---------------------------------------------------------------------------
+// Hot contiguous column loops
+// ---------------------------------------------------------------------------
+
+/// Integrates `position += linear * dt` over every Transform+Velocity archetype.
+pub fn World.integrate_velocity(mut w: World, dt: f32) {
+    let n = w.archetypes.len()
+    for i in 0..n {
+        w.archetypes[i].integrate_velocity(dt)
+    }
+}
+
+/// Refreshes world AABBs for every Transform+Bounds archetype.
+pub fn World.update_bounds(mut w: World) {
+    let n = w.archetypes.len()
+    for i in 0..n {
+        w.archetypes[i].update_bounds()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Closure-based query helpers (convenience for custom systems)
+// ---------------------------------------------------------------------------
+
+/// Visits every Transform, lending a mutable value and writing it back.
+pub fn World.for_each_transform(mut w: World, f: |mut Transform| -> ()) {
+    let n = w.archetypes.len()
+    for ai in 0..n {
+        if (w.archetypes[ai].signature & COMP_TRANSFORM) != 0u32 {
+            let count = w.archetypes[ai].entity_count()
+            for i in 0..count {
+                if w.archetypes[ai].transform_at(i) is .Some(t0) {
+                    let t = t0
+                    f(mut t)
+                    let _ = w.archetypes[ai].set_transform_at(i, t)
+                }
+            }
+        }
+    }
+}
+
+/// Visits every Transform+Velocity pair, lending the Transform mutably.
+pub fn World.for_each_transform_velocity(
+    mut w: World,
+    f: |mut Transform, Velocity| -> (),
+) {
+    let n = w.archetypes.len()
+    for ai in 0..n {
+        if (w.archetypes[ai].signature & (COMP_TRANSFORM | COMP_VELOCITY))
+            == (COMP_TRANSFORM | COMP_VELOCITY)
+        {
+            let count = w.archetypes[ai].entity_count()
+            for i in 0..count {
+                if w.archetypes[ai].transform_at(i) is .Some(t0) {
+                    if w.archetypes[ai].velocity_at(i) is .Some(v) {
+                        let t = t0
+                        f(mut t, v)
+                        let _ = w.archetypes[ai].set_transform_at(i, t)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Visits every entity with Transform (read-only component copies).
+pub fn World.for_each_entity_transform(mut w: World, f: |Entity, Transform| -> ()) {
+    let n = w.archetypes.len()
+    for ai in 0..n {
+        if (w.archetypes[ai].signature & COMP_TRANSFORM) != 0u32 {
+            let count = w.archetypes[ai].entity_count()
+            for i in 0..count {
+                if w.archetypes[ai].entity_at(i) is .Some(e) {
+                    if w.archetypes[ai].transform_at(i) is .Some(t) {
+                        f(e, t)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Visits every entity with Transform+Bounds (read-only component copies).
+pub fn World.for_each_entity_transform_bounds(
+    mut w: World,
+    f: |Entity, Transform, Bounds| -> (),
+) {
+    let n = w.archetypes.len()
+    for ai in 0..n {
+        if (w.archetypes[ai].signature & (COMP_TRANSFORM | COMP_BOUNDS))
+            == (COMP_TRANSFORM | COMP_BOUNDS)
+        {
+            let count = w.archetypes[ai].entity_count()
+            for i in 0..count {
+                if w.archetypes[ai].entity_at(i) is .Some(e) {
+                    if w.archetypes[ai].transform_at(i) is .Some(t) {
+                        if w.archetypes[ai].bounds_at(i) is .Some(b) {
+                            f(e, t, b)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal archetype synchronization
+// ---------------------------------------------------------------------------
+
+priv fn World.ensure_archetype(mut w: World, signature: u32) -> u64 {
+    let sig = signature & COMP_ALL
+    let n = w.archetypes.len()
+    for i in 0..n {
+        if w.archetypes[i].signature == sig {
+            return i
+        }
+    }
+    w.archetypes.push(Archetype.new(sig))
+    w.archetypes.len() - 1u64
+}
+
+priv fn Archetype.read_row(a: Archetype, row: u64) -> (Transform, Velocity, Bounds) {
+    let t = a.transform_at(row) ?? Transform {}
+    let v = a.velocity_at(row) ?? Velocity {}
+    let b = a.bounds_at(row) ?? Bounds {}
+    (t, v, b)
+}
+
+priv fn World.apply_command(mut w: World, cmd: Command) {
+    match cmd {
+        .Spawn { entity, signature, transform, velocity, bounds } => {
+            w.apply_spawn(entity, signature, transform, velocity, bounds)
+        },
+        .Despawn { entity } => {
+            let _ = w.apply_despawn(entity)
+        },
+        .AddTransform { entity, value } => w.apply_add_transform(entity, value),
+        .AddVelocity { entity, value } => w.apply_add_velocity(entity, value),
+        .AddBounds { entity, value } => w.apply_add_bounds(entity, value),
+        .RemoveTransform { entity } => w.apply_remove_transform(entity),
+        .RemoveVelocity { entity } => w.apply_remove_velocity(entity),
+        .RemoveBounds { entity } => w.apply_remove_bounds(entity),
+    }
+}
+
+priv fn World.apply_spawn(
+    mut w: World,
+    entity: Entity,
+    signature: u32,
+    transform: Transform,
+    velocity: Velocity,
+    bounds: Bounds,
+) {
+    let idx = entity.index.to_u64()
+    if idx >= w.slots.len() {
+        return
+    }
+    let s = w.slots[idx]
+    if !s.alive || s.generation != entity.generation || s.placed {
+        return
+    }
+    let sig = signature & COMP_ALL
+    let ai = w.ensure_archetype(sig)
+    let row = w.archetypes[ai].push_row(entity, transform, velocity, bounds)
+    w.slots[idx].archetype = ai.to_u32()
+    w.slots[idx].row = row.to_u32()
+    w.slots[idx].placed = true
+}
+
+priv fn World.remove_row_at(mut w: World, ai: u64, row: u64) {
+    let last = w.archetypes[ai].entity_count() - 1u64
+    let moved = w.archetypes[ai].entity_at(last) ?? Entity.INVALID
+    w.archetypes[ai].swap_pop_row(row)
+    if row != last && moved != Entity.INVALID {
+        let mi = moved.index.to_u64()
+        if mi < w.slots.len() {
+            w.slots[mi].row = row.to_u32()
+        }
+    }
+}
+
+priv fn World.apply_despawn(mut w: World, entity: Entity) -> bool {
+    let idx = entity.index.to_u64()
+    if idx >= w.slots.len() {
+        return false
+    }
+    let s = w.slots[idx]
+    if !s.alive || s.generation != entity.generation {
+        return false
+    }
+    if s.placed {
+        w.remove_row_at(s.archetype.to_u64(), s.row.to_u64())
+    }
+    let next_gen = s.generation + 1u32
+    if next_gen == 0u32 {
+        next_gen = 1u32
+    }
+    w.slots[idx] = Slot {
+        generation: next_gen,
+        alive: false,
+        placed: false,
+        archetype: 0u32,
+        row: 0u32,
+    }
+    w.free.push(entity.index)
+    if w.alive_count > 0u64 {
+        w.alive_count -= 1u64
+    }
+    true
+}
+
+priv fn World.migrate_signature(
+    mut w: World,
+    entity: Entity,
+    new_sig: u32,
+    transform: Transform,
+    velocity: Velocity,
+    bounds: Bounds,
+) -> bool {
+    let idx = entity.index.to_u64()
+    if idx >= w.slots.len() {
+        return false
+    }
+    let s = w.slots[idx]
+    if !s.alive || !s.placed || s.generation != entity.generation {
+        return false
+    }
+    let old_ai = s.archetype.to_u64()
+    let row = s.row.to_u64()
+    let old_sig = w.archetypes[old_ai].signature
+    let sig = new_sig & COMP_ALL
+    if old_sig == sig {
+        if (sig & COMP_TRANSFORM) != 0u32 {
+            let _ = w.archetypes[old_ai].set_transform_at(row, transform)
+        }
+        if (sig & COMP_VELOCITY) != 0u32 {
+            let _ = w.archetypes[old_ai].set_velocity_at(row, velocity)
+        }
+        if (sig & COMP_BOUNDS) != 0u32 {
+            let _ = w.archetypes[old_ai].set_bounds_at(row, bounds)
+        }
+        return true
+    }
+    let new_ai = w.ensure_archetype(sig)
+    let new_row = w.archetypes[new_ai].push_row(entity, transform, velocity, bounds)
+    let last = w.archetypes[old_ai].entity_count() - 1u64
+    let moved = w.archetypes[old_ai].entity_at(last) ?? Entity.INVALID
+    w.archetypes[old_ai].swap_pop_row(row)
+    if row != last && moved != Entity.INVALID {
+        let mi = moved.index.to_u64()
+        if mi < w.slots.len() {
+            w.slots[mi].row = row.to_u32()
+        }
+    }
+    w.slots[idx].archetype = new_ai.to_u32()
+    w.slots[idx].row = new_row.to_u32()
+    w.slots[idx].placed = true
+    true
+}
+
+priv fn World.apply_add_transform(mut w: World, entity: Entity, value: Transform) {
+    let idx = entity.index.to_u64()
+    if idx >= w.slots.len() {
+        return
+    }
+    let s = w.slots[idx]
+    if !s.alive || !s.placed || s.generation != entity.generation {
+        return
+    }
+    let old_ai = s.archetype.to_u64()
+    let row = s.row.to_u64()
+    let old_sig = w.archetypes[old_ai].signature
+    let (_t_old, v_old, b_old) = w.archetypes[old_ai].read_row(row)
+    let _ = w.migrate_signature(entity, old_sig | COMP_TRANSFORM, value, v_old, b_old)
+}
+
+priv fn World.apply_add_velocity(mut w: World, entity: Entity, value: Velocity) {
+    let idx = entity.index.to_u64()
+    if idx >= w.slots.len() {
+        return
+    }
+    let s = w.slots[idx]
+    if !s.alive || !s.placed || s.generation != entity.generation {
+        return
+    }
+    let old_ai = s.archetype.to_u64()
+    let row = s.row.to_u64()
+    let old_sig = w.archetypes[old_ai].signature
+    let (t_old, _v_old, b_old) = w.archetypes[old_ai].read_row(row)
+    let _ = w.migrate_signature(entity, old_sig | COMP_VELOCITY, t_old, value, b_old)
+}
+
+priv fn World.apply_add_bounds(mut w: World, entity: Entity, value: Bounds) {
+    let idx = entity.index.to_u64()
+    if idx >= w.slots.len() {
+        return
+    }
+    let s = w.slots[idx]
+    if !s.alive || !s.placed || s.generation != entity.generation {
+        return
+    }
+    let old_ai = s.archetype.to_u64()
+    let row = s.row.to_u64()
+    let old_sig = w.archetypes[old_ai].signature
+    let (t_old, v_old, _b_old) = w.archetypes[old_ai].read_row(row)
+    let _ = w.migrate_signature(entity, old_sig | COMP_BOUNDS, t_old, v_old, value)
+}
+
+priv fn World.apply_remove_transform(mut w: World, entity: Entity) {
+    let idx = entity.index.to_u64()
+    if idx >= w.slots.len() {
+        return
+    }
+    let s = w.slots[idx]
+    if !s.alive || !s.placed || s.generation != entity.generation {
+        return
+    }
+    let old_ai = s.archetype.to_u64()
+    let row = s.row.to_u64()
+    let old_sig = w.archetypes[old_ai].signature
+    if (old_sig & COMP_TRANSFORM) == 0u32 {
+        return
+    }
+    let (t_old, v_old, b_old) = w.archetypes[old_ai].read_row(row)
+    let new_sig = old_sig & (COMP_ALL - COMP_TRANSFORM)
+    let _ = w.migrate_signature(entity, new_sig, t_old, v_old, b_old)
+}
+
+priv fn World.apply_remove_velocity(mut w: World, entity: Entity) {
+    let idx = entity.index.to_u64()
+    if idx >= w.slots.len() {
+        return
+    }
+    let s = w.slots[idx]
+    if !s.alive || !s.placed || s.generation != entity.generation {
+        return
+    }
+    let old_ai = s.archetype.to_u64()
+    let row = s.row.to_u64()
+    let old_sig = w.archetypes[old_ai].signature
+    if (old_sig & COMP_VELOCITY) == 0u32 {
+        return
+    }
+    let (t_old, v_old, b_old) = w.archetypes[old_ai].read_row(row)
+    let new_sig = old_sig & (COMP_ALL - COMP_VELOCITY)
+    let _ = w.migrate_signature(entity, new_sig, t_old, v_old, b_old)
+}
+
+priv fn World.apply_remove_bounds(mut w: World, entity: Entity) {
+    let idx = entity.index.to_u64()
+    if idx >= w.slots.len() {
+        return
+    }
+    let s = w.slots[idx]
+    if !s.alive || !s.placed || s.generation != entity.generation {
+        return
+    }
+    let old_ai = s.archetype.to_u64()
+    let row = s.row.to_u64()
+    let old_sig = w.archetypes[old_ai].signature
+    if (old_sig & COMP_BOUNDS) == 0u32 {
+        return
+    }
+    let (t_old, v_old, b_old) = w.archetypes[old_ai].read_row(row)
+    let new_sig = old_sig & (COMP_ALL - COMP_BOUNDS)
+    let _ = w.migrate_signature(entity, new_sig, t_old, v_old, b_old)
+}

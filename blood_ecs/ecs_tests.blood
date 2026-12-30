@@ -1,0 +1,1243 @@
+/// Tests for `blood_ecs`: generational handles, archetype SoA columns and swap-pop
+/// migration, deferred structural sync, deterministic scheduling, property-checked
+/// storage invariants, and a 1,000-frame headless deterministic simulation.
+namespace blood_ecs.tests
+
+// ---------------------------------------------------------------------------
+// Construction and assertion helpers
+// ---------------------------------------------------------------------------
+
+priv fn v3(x: f32, y: f32, z: f32) -> blood_math.Vec3 {
+    blood_math.Vec3.new(x, y, z)
+}
+
+priv fn tf(x: f32, y: f32, z: f32) -> blood_ecs.Transform {
+    blood_ecs.Transform.at(v3(x, y, z))
+}
+
+priv fn vel(x: f32, y: f32, z: f32) -> blood_ecs.Velocity {
+    blood_ecs.Velocity.from_linear(v3(x, y, z))
+}
+
+priv fn half(hx: f32, hy: f32, hz: f32) -> blood_ecs.Bounds {
+    blood_ecs.Bounds { half_extents: v3(hx, hy, hz) }
+}
+
+priv fn ent_at(v: Vec<blood_ecs.Entity>, i: u64) -> blood_ecs.Entity {
+    if v.get_view(i) is .Some(e) {
+        e.to_owned()
+    } else {
+        blood_ecs.Entity.INVALID
+    }
+}
+
+priv fn x_of(w: blood_ecs.World, e: blood_ecs.Entity) -> f32 {
+    if blood_ecs.World.get_transform(w, e) is .Some(t) {
+        t.position.x
+    } else {
+        -9999.0
+    }
+}
+
+/// Validates every storage invariant across all archetypes and rows.
+priv fn invariants_hold(w: blood_ecs.World) -> bool {
+    if blood_ecs.World.pending_commands(w) != 0u64 {
+        return false
+    }
+    let arches = blood_ecs.World.archetypes_view(w)
+    let total = 0u64
+    for ai in 0..arches.len() {
+        let a = arches[ai]
+        let sig = a.signature
+        if (sig & 0xffff_fff8u32) != 0u32 {
+            return false
+        }
+        let count = a.entity_count()
+        total += count
+        let ents = a.entities_view()
+        let ts = a.transforms_view()
+        let vs = a.velocities_view()
+        let bs = a.bounds_view()
+        if ents.len() != count {
+            return false
+        }
+        if (sig & blood_ecs.COMP_TRANSFORM) != 0u32 {
+            if ts.len() != count {
+                return false
+            }
+        } else if ts.len() != 0u64 {
+            return false
+        }
+        if (sig & blood_ecs.COMP_VELOCITY) != 0u32 {
+            if vs.len() != count {
+                return false
+            }
+        } else if vs.len() != 0u64 {
+            return false
+        }
+        if (sig & blood_ecs.COMP_BOUNDS) != 0u32 {
+            if bs.len() != count {
+                return false
+            }
+        } else if bs.len() != 0u64 {
+            return false
+        }
+        for row in 0..count {
+            if a.entity_at(row) is .Some(e) {
+                if !blood_ecs.World.is_alive(w, e) {
+                    return false
+                }
+                if blood_ecs.World.location_of(w, e) is .Some(loc) {
+                    if loc.0 != ai.to_u32() || loc.1 != row.to_u32() {
+                        return false
+                    }
+                } else {
+                    return false
+                }
+                if blood_ecs.World.component_mask(w, e) is .Some(mask) {
+                    if mask != sig {
+                        return false
+                    }
+                } else {
+                    return false
+                }
+                if (sig & blood_ecs.COMP_TRANSFORM) != 0u32 {
+                    if blood_ecs.World.get_transform(w, e) is .None { return false }
+                } else if blood_ecs.World.get_transform(w, e) is .Some(_) {
+                    return false
+                }
+                if (sig & blood_ecs.COMP_VELOCITY) != 0u32 {
+                    if blood_ecs.World.get_velocity(w, e) is .None { return false }
+                } else if blood_ecs.World.get_velocity(w, e) is .Some(_) {
+                    return false
+                }
+                if (sig & blood_ecs.COMP_BOUNDS) != 0u32 {
+                    if blood_ecs.World.get_bounds(w, e) is .None { return false }
+                } else if blood_ecs.World.get_bounds(w, e) is .Some(_) {
+                    return false
+                }
+            } else {
+                return false
+            }
+        }
+    }
+    total == blood_ecs.World.archived_entity_count(w)
+        && total == blood_ecs.World.alive_count(w)
+}
+
+priv fn count_for_signature(w: blood_ecs.World, sig: u32) -> u64 {
+    let arches = blood_ecs.World.archetypes_view(w)
+    let total = 0u64
+    for i in 0..arches.len() {
+        if arches[i].signature == sig {
+            total += arches[i].entity_count()
+        }
+    }
+    total
+}
+
+priv fn find_archetype(w: blood_ecs.World, sig: u32) -> Option<u64> {
+    let n = blood_ecs.World.archetype_count(w)
+    for i in 0..n {
+        if blood_ecs.World.archetype_signature(w, i) is .Some(s) && s == sig {
+            return Option.Some(i)
+        }
+    }
+    Option.None
+}
+
+priv fn mix32(h: u64, x: u32) -> u64 {
+    h ^ (x.to_u64() * 0x9e37_79b1u64)
+}
+
+/// Order-sensitive fingerprint of all components and entity handles in table order.
+priv fn world_fingerprint(w: blood_ecs.World) -> u64 {
+    let h = 0x1234_5678_9abc_def0u64
+    let arches = blood_ecs.World.archetypes_view(w)
+    let h2 = mix32(h, arches.len().to_u32())
+    for ai in 0..arches.len() {
+        let a = arches[ai]
+        h2 = mix32(h2, a.signature)
+        h2 = mix32(h2, a.entity_count().to_u32())
+        let count = a.entity_count()
+        for row in 0..count {
+            if a.entity_at(row) is .Some(e) {
+                h2 = mix32(h2, e.index)
+                h2 = mix32(h2, e.generation)
+            }
+            if a.transform_at(row) is .Some(t) {
+                h2 = mix32(h2, t.position.x.to_bits())
+                h2 = mix32(h2, t.position.y.to_bits())
+                h2 = mix32(h2, t.position.z.to_bits())
+                h2 = mix32(h2, t.rotation.x.to_bits())
+                h2 = mix32(h2, t.rotation.y.to_bits())
+                h2 = mix32(h2, t.rotation.z.to_bits())
+                h2 = mix32(h2, t.scale.x.to_bits())
+                h2 = mix32(h2, t.scale.y.to_bits())
+                h2 = mix32(h2, t.scale.z.to_bits())
+            }
+            if a.velocity_at(row) is .Some(v) {
+                h2 = mix32(h2, v.linear.x.to_bits())
+                h2 = mix32(h2, v.linear.y.to_bits())
+                h2 = mix32(h2, v.linear.z.to_bits())
+            }
+            if a.bounds_at(row) is .Some(b) {
+                h2 = mix32(h2, b.aabb.min.x.to_bits())
+                h2 = mix32(h2, b.aabb.min.y.to_bits())
+                h2 = mix32(h2, b.aabb.min.z.to_bits())
+                h2 = mix32(h2, b.aabb.max.x.to_bits())
+                h2 = mix32(h2, b.aabb.max.y.to_bits())
+                h2 = mix32(h2, b.aabb.max.z.to_bits())
+                h2 = mix32(h2, b.half_extents.x.to_bits())
+                h2 = mix32(h2, b.half_extents.y.to_bits())
+                h2 = mix32(h2, b.half_extents.z.to_bits())
+            }
+        }
+    }
+    h2
+}
+
+// ---------------------------------------------------------------------------
+// Generational entity handles
+// ---------------------------------------------------------------------------
+
+test "despawn bumps generation and stale handles cannot alias recycled entities" {
+    let w = blood_ecs.World.new()
+    let first = w.spawn_tvb(tf(1.0, 2.0, 3.0), vel(4.0, 5.0, 6.0), half(0.5, 0.5, 0.5))
+    assert first.index == 0u32 && first.generation == 1u32
+    assert blood_ecs.World.is_alive(w, first)
+    assert blood_ecs.World.alive_count(w) == 1u64
+    assert blood_ecs.World.archived_entity_count(w) == 1u64
+
+    assert blood_ecs.World.despawn(mut w, first)
+    assert !blood_ecs.World.is_alive(w, first)
+    assert blood_ecs.World.get_transform(w, first) is .None
+    assert blood_ecs.World.get_velocity(w, first) is .None
+    assert blood_ecs.World.get_bounds(w, first) is .None
+    assert blood_ecs.World.location_of(w, first) is .None
+    assert !blood_ecs.World.despawn(mut w, first)
+    assert !blood_ecs.World.add_velocity(mut w, first, vel(1.0, 1.0, 1.0))
+    assert !blood_ecs.World.remove_transform(mut w, first)
+    assert !blood_ecs.World.set_transform(mut w, first, tf(9.0, 9.0, 9.0))
+    assert blood_ecs.World.alive_count(w) == 0u64
+    assert blood_ecs.World.archived_entity_count(w) == 0u64
+
+    let second = w.spawn_transform(tf(7.0, 8.0, 9.0))
+    assert second.index == first.index
+    assert second.generation == first.generation + 1u32
+    assert second != first
+    assert !blood_ecs.World.is_alive(w, first)
+    assert blood_ecs.World.is_alive(w, second)
+    assert blood_ecs.World.get_transform(w, second) is .Some(t) && t.position.x == 7.0
+    assert blood_ecs.World.alive_count(w) == 1u64
+    assert blood_ecs.World.archived_entity_count(w) == 1u64
+    assert invariants_hold(w)
+}
+
+test "free list recycle order is LIFO and deterministic" {
+    let w = blood_ecs.World.new()
+    let a = w.spawn_transform(tf(0.0, 0.0, 0.0))
+    let b = w.spawn_transform(tf(1.0, 0.0, 0.0))
+    let c = w.spawn_transform(tf(2.0, 0.0, 0.0))
+    assert blood_ecs.World.despawn(mut w, a)
+    assert blood_ecs.World.despawn(mut w, b)
+    let r1 = w.spawn_empty()
+    assert r1.index == b.index && r1.generation == b.generation + 1u32
+    let r2 = w.spawn_empty()
+    assert r2.index == a.index && r2.generation == a.generation + 1u32
+    assert blood_ecs.World.despawn(mut w, c)
+    let r3 = w.spawn_empty()
+    assert r3.index == c.index && r3.generation == c.generation + 1u32
+    assert invariants_hold(w)
+}
+
+// ---------------------------------------------------------------------------
+// Archetype SoA storage, swap-pop, and migration
+// ---------------------------------------------------------------------------
+
+test "spawns group into unique archetypes with contiguous columns" {
+    let w = blood_ecs.World.new()
+    let e_t = w.spawn_transform(tf(1.0, 0.0, 0.0))
+    let e_tv = w.spawn_tv(tf(2.0, 0.0, 0.0), vel(1.0, 0.0, 0.0))
+    let e_tvb = w.spawn_tvb(tf(3.0, 0.0, 0.0), vel(0.0, 1.0, 0.0), half(1.0, 1.0, 1.0))
+    let e_empty = w.spawn_empty()
+    let e_tv2 = w.spawn_tv(tf(4.0, 0.0, 0.0), vel(-1.0, 0.0, 0.0))
+    let e_tv3 = w.spawn_tv(tf(5.0, 0.0, 0.0), vel(0.0, -1.0, 0.0))
+
+    assert blood_ecs.World.archetype_count(w) == 4u64
+    let sig_t = find_archetype(w, blood_ecs.COMP_TRANSFORM) ?? 99u64
+    let sig_tv = find_archetype(w, blood_ecs.COMP_TRANSFORM | blood_ecs.COMP_VELOCITY) ?? 99u64
+    let sig_tvb =
+        find_archetype(w, blood_ecs.COMP_TRANSFORM | blood_ecs.COMP_VELOCITY | blood_ecs.COMP_BOUNDS)
+        ?? 99u64
+    let sig_empty = find_archetype(w, 0u32) ?? 99u64
+    assert sig_t != 99u64 && sig_tv != 99u64 && sig_tvb != 99u64 && sig_empty != 99u64
+    assert count_for_signature(w, blood_ecs.COMP_TRANSFORM) == 1u64
+    assert count_for_signature(w, blood_ecs.COMP_TRANSFORM | blood_ecs.COMP_VELOCITY) == 3u64
+    assert count_for_signature(w, blood_ecs.COMP_TRANSFORM | blood_ecs.COMP_VELOCITY | blood_ecs.COMP_BOUNDS) == 1u64
+    assert count_for_signature(w, 0u32) == 1u64
+
+    let arches = blood_ecs.World.archetypes_view(w)
+    for ai in 0..arches.len() {
+        let a = arches[ai]
+        let count = a.entity_count()
+        assert a.entities_view().len() == count
+        assert a.transforms_view().len() == if (a.signature & blood_ecs.COMP_TRANSFORM) != 0u32 { count } else { 0u64 }
+        assert a.velocities_view().len() == if (a.signature & blood_ecs.COMP_VELOCITY) != 0u32 { count } else { 0u64 }
+        assert a.bounds_view().len() == if (a.signature & blood_ecs.COMP_BOUNDS) != 0u32 { count } else { 0u64 }
+    }
+    assert blood_ecs.World.component_mask(w, e_t) is .Some(1u32)
+    assert blood_ecs.World.component_mask(w, e_tv) is .Some(3u32)
+    assert blood_ecs.World.component_mask(w, e_tvb) is .Some(7u32)
+    assert blood_ecs.World.component_mask(w, e_empty) is .Some(0u32)
+    assert blood_ecs.World.component_mask(w, e_tv2) is .Some(3u32)
+    assert blood_ecs.World.component_mask(w, e_tv3) is .Some(3u32)
+    assert invariants_hold(w)
+}
+
+test "swap-pop removal updates the moved entity's location and preserves data" {
+    let w = blood_ecs.World.new()
+    let a = w.spawn_tvb(tf(1.0, 0.0, 0.0), vel(1.0, 0.0, 0.0), half(1.0, 1.0, 1.0))
+    let b = w.spawn_tvb(tf(2.0, 0.0, 0.0), vel(2.0, 0.0, 0.0), half(2.0, 2.0, 2.0))
+    let c = w.spawn_tvb(tf(3.0, 0.0, 0.0), vel(3.0, 0.0, 0.0), half(3.0, 3.0, 3.0))
+    let d = w.spawn_tvb(tf(4.0, 0.0, 0.0), vel(4.0, 0.0, 0.0), half(4.0, 4.0, 4.0))
+    assert blood_ecs.World.location_of(w, b) is .Some(before) && before.1 == 1u32
+    assert blood_ecs.World.location_of(w, d) is .Some(before_d) && before_d.1 == 3u32
+
+    // Removing row 1 moves the last row (d) into row 1.
+    assert blood_ecs.World.despawn(mut w, b)
+    assert blood_ecs.World.location_of(w, d) is .Some(after_d) && after_d.1 == 1u32
+    assert x_of(w, d) == 4.0
+    assert blood_ecs.World.get_velocity(w, d) is .Some(vd) && vd.linear.x == 4.0
+    assert blood_ecs.World.get_bounds(w, d) is .Some(bd) && bd.half_extents.x == 4.0
+    assert x_of(w, a) == 1.0 && x_of(w, c) == 3.0
+    assert blood_ecs.World.archived_entity_count(w) == 3u64
+    assert invariants_hold(w)
+}
+
+test "component add/remove migrates between archetypes and preserves other columns" {
+    let w = blood_ecs.World.new()
+    let e = w.spawn_transform(tf(1.5, -2.5, 3.5))
+    assert blood_ecs.World.component_mask(w, e) is .Some(1u32)
+    assert blood_ecs.World.has_transform(w, e) && !blood_ecs.World.has_velocity(w, e) && !blood_ecs.World.has_bounds(w, e)
+
+    assert blood_ecs.World.add_velocity(mut w, e, vel(4.0, 5.0, 6.0))
+    assert blood_ecs.World.component_mask(w, e) is .Some(3u32)
+    assert x_of(w, e) == 1.5
+    assert blood_ecs.World.get_velocity(w, e) is .Some(v) && v.linear.x == 4.0 && v.linear.y == 5.0 && v.linear.z == 6.0
+
+    assert blood_ecs.World.add_bounds(mut w, e, half(0.5, 1.0, 1.5))
+    assert blood_ecs.World.component_mask(w, e) is .Some(7u32)
+    assert x_of(w, e) == 1.5
+    assert blood_ecs.World.get_velocity(w, e) is .Some(v2) && v2.linear.z == 6.0
+    assert blood_ecs.World.get_bounds(w, e) is .Some(b) && b.half_extents.y == 1.0
+
+    // Adding an already-present component replaces its value in place.
+    assert blood_ecs.World.add_velocity(mut w, e, vel(7.0, 8.0, 9.0))
+    assert blood_ecs.World.component_mask(w, e) is .Some(7u32)
+    assert blood_ecs.World.get_velocity(w, e) is .Some(v3v) && v3v.linear.x == 7.0
+
+    assert blood_ecs.World.remove_transform(mut w, e)
+    assert blood_ecs.World.component_mask(w, e) is .Some(6u32)
+    assert blood_ecs.World.get_transform(w, e) is .None
+    assert blood_ecs.World.get_velocity(w, e) is .Some(v4) && v4.linear.x == 7.0
+    assert blood_ecs.World.get_bounds(w, e) is .Some(b2) && b2.half_extents.z == 1.5
+
+    assert blood_ecs.World.remove_bounds(mut w, e)
+    assert blood_ecs.World.component_mask(w, e) is .Some(2u32)
+    assert blood_ecs.World.get_velocity(w, e) is .Some(v5) && v5.linear.x == 7.0
+
+    assert blood_ecs.World.remove_velocity(mut w, e)
+    assert blood_ecs.World.component_mask(w, e) is .Some(0u32)
+    assert blood_ecs.World.component_mask(w, e) is .Some(0u32)
+    assert invariants_hold(w)
+
+    // Removing an absent component is a no-op.
+    assert blood_ecs.World.remove_velocity(mut w, e)
+    assert blood_ecs.World.component_mask(w, e) is .Some(0u32)
+    assert invariants_hold(w)
+}
+
+test "migration preserves other entities' rows when swap-pop moves the tail" {
+    let w = blood_ecs.World.new()
+    let a = w.spawn_tv(tf(1.0, 0.0, 0.0), vel(1.0, 0.0, 0.0))
+    let b = w.spawn_tv(tf(2.0, 0.0, 0.0), vel(2.0, 0.0, 0.0))
+    let c = w.spawn_tv(tf(3.0, 0.0, 0.0), vel(3.0, 0.0, 0.0))
+    assert blood_ecs.World.location_of(w, a) is .Some(la) && la.1 == 0u32
+    // Migrating row 0 moves the last row (c) into row 0 of the old archetype.
+    assert blood_ecs.World.add_bounds(mut w, a, half(0.25, 0.25, 0.25))
+    assert blood_ecs.World.location_of(w, c) is .Some(lc) && lc.1 == 0u32
+    assert x_of(w, a) == 1.0 && x_of(w, c) == 3.0 && x_of(w, b) == 2.0
+    assert blood_ecs.World.get_velocity(w, c) is .Some(vc) && vc.linear.x == 3.0
+    assert blood_ecs.World.component_mask(w, a) is .Some(7u32)
+    assert blood_ecs.World.component_mask(w, c) is .Some(3u32)
+    assert invariants_hold(w)
+}
+
+// ---------------------------------------------------------------------------
+// Contiguous loops and bounds updates
+// ---------------------------------------------------------------------------
+
+test "integrate_velocity and update_bounds walk dense columns exactly" {
+    let w = blood_ecs.World.new()
+    let n = 64u64
+    let handles: Vec<blood_ecs.Entity> = Vec.new()
+    for i in 0..n {
+        let fi = i.to_f32()
+        let mask = i % 4u64
+        if mask == 0u64 {
+            handles.push(w.spawn_tvb(tf(fi, -fi, 0.5), vel(1.0, 2.0, -0.5), half(0.5, 1.0, 1.5)))
+        } else if mask == 1u64 {
+            handles.push(w.spawn_tv(tf(fi, -fi, 0.0), vel(-1.0, 0.5, 1.0)))
+        } else if mask == 2u64 {
+            handles.push(w.spawn_transform(tf(fi, 0.0, 0.0)))
+        } else {
+            handles.push(blood_ecs.World.spawn_bounds_only(mut w, tf(fi, 0.0, 0.0), half(1.0, 2.0, 3.0)))
+        }
+    }
+    let dt = 0.5f32
+    blood_ecs.World.integrate_velocity(mut w, dt)
+    blood_ecs.World.update_bounds(mut w)
+    for i in 0..n {
+        let fi = i.to_f32()
+        let e = ent_at(handles, i)
+        let kind = i % 4u64
+        if kind == 0u64 {
+            assert x_of(w, e) == fi + 1.0 * dt
+            let p = v3(fi + 1.0 * dt, -fi + 2.0 * dt, 0.5 + (-0.5) * dt)
+            assert blood_ecs.World.get_transform(w, e) is .Some(t) && t.position == p
+            let want = blood_math.Aabb.from_center_half_extents(p, v3(0.5, 1.0, 1.5))
+            assert blood_ecs.World.get_bounds(w, e) is .Some(b) && b.aabb == want
+        } else if kind == 1u64 {
+            assert x_of(w, e) == fi + (-1.0) * dt
+            assert blood_ecs.World.get_bounds(w, e) is .None
+        } else if kind == 2u64 {
+            assert x_of(w, e) == fi
+            assert blood_ecs.World.get_velocity(w, e) is .None
+        } else {
+            assert x_of(w, e) == fi
+            let want = blood_math.Aabb.from_center_half_extents(v3(fi, 0.0, 0.0), v3(1.0, 2.0, 3.0))
+            assert blood_ecs.World.get_bounds(w, e) is .Some(b) && b.aabb == want
+        }
+    }
+    assert invariants_hold(w)
+}
+
+test "closure query helpers edit transforms and visit entity-handle pairs" {
+    let w = blood_ecs.World.new()
+    let e1 = w.spawn_tvb(tf(1.0, 0.0, 0.0), vel(1.0, 0.0, 0.0), half(0.5, 0.5, 0.5))
+    let e2 = w.spawn_tv(tf(2.0, 0.0, 0.0), vel(0.0, 1.0, 0.0))
+    let e3 = w.spawn_transform(tf(3.0, 0.0, 0.0))
+
+    w.for_each_transform_velocity(|mut t: blood_ecs.Transform, v: blood_ecs.Velocity| -> () {
+        t.position.x += v.linear.x * 10.0
+        t.position.y += v.linear.y * 10.0
+    })
+    assert x_of(w, e1) == 11.0
+    assert x_of(w, e2) == 2.0
+    assert blood_ecs.World.get_transform(w, e2) is .Some(t2) && t2.position.y == 10.0
+    assert x_of(w, e3) == 3.0
+
+    w.for_each_transform(|mut t: blood_ecs.Transform| -> () {
+        t.position.z = t.position.x + 1.0
+    })
+    assert blood_ecs.World.get_transform(w, e1) is .Some(t1) && t1.position.z == 12.0
+    assert blood_ecs.World.get_transform(w, e3) is .Some(t3) && t3.position.z == 4.0
+
+    let seen: Vec<blood_ecs.Entity> = Vec.new()
+    w.for_each_entity_transform_bounds(|e: blood_ecs.Entity, _t: blood_ecs.Transform, _b: blood_ecs.Bounds| -> () {
+        seen.push(e)
+    })
+    assert seen.len() == 1u64 && ent_at(seen, 0u64) == e1
+    assert invariants_hold(w)
+}
+
+test "archetype columns can be edited directly through mutable slices" {
+    let w = blood_ecs.World.new()
+    let e = w.spawn_transform(tf(1.0, 2.0, 3.0))
+    {
+        let arches = blood_ecs.World.archetypes(mut w)
+        for ai in 0..arches.len() {
+            if (arches[ai].signature & blood_ecs.COMP_TRANSFORM) != 0u32 {
+                let ts = arches[ai].transforms_mut()
+                for i in 0..ts.len() {
+                    ts[i].position.x += 10.0
+                }
+            }
+        }
+    }
+    assert x_of(w, e) == 11.0
+    assert invariants_hold(w)
+}
+
+// ---------------------------------------------------------------------------
+// Deferred structural mutation and fixed-order scheduling
+// ---------------------------------------------------------------------------
+
+test "structural mutations outside systems apply immediately" {
+    let w = blood_ecs.World.new()
+    let e = w.spawn_tv(tf(1.0, 0.0, 0.0), vel(0.0, 0.0, 0.0))
+    assert blood_ecs.World.pending_commands(w) == 0u64
+    assert blood_ecs.World.location_of(w, e) is .Some(_)
+    assert blood_ecs.World.add_bounds(mut w, e, half(1.0, 1.0, 1.0))
+    assert blood_ecs.World.pending_commands(w) == 0u64
+    assert blood_ecs.World.component_mask(w, e) is .Some(7u32)
+    assert blood_ecs.World.despawn(mut w, e)
+    assert blood_ecs.World.pending_commands(w) == 0u64
+    assert !blood_ecs.World.is_alive(w, e)
+    assert invariants_hold(w)
+}
+
+test "component-only spawn helper keeps rows dense" {
+    let w = blood_ecs.World.new()
+    let e = blood_ecs.World.spawn_bounds_only(mut w, tf(1.0, 2.0, 3.0), half(0.5, 1.0, 2.0))
+    assert blood_ecs.World.component_mask(w, e) is .Some(mask) && mask == (blood_ecs.COMP_TRANSFORM | blood_ecs.COMP_BOUNDS)
+    blood_ecs.World.update_bounds(mut w)
+    let want = blood_math.Aabb.from_center_half_extents(v3(1.0, 2.0, 3.0), v3(0.5, 1.0, 2.0))
+    assert blood_ecs.World.get_bounds(w, e) is .Some(b) && b.aabb == want
+    assert invariants_hold(w)
+}
+
+priv fn order_double(mut w: blood_ecs.World, _dt: f32) {
+    w.for_each_transform(|mut t: blood_ecs.Transform| -> () {
+        t.position.x = t.position.x * 2.0
+    })
+}
+
+priv fn order_add_one(mut w: blood_ecs.World, _dt: f32) {
+    w.for_each_transform(|mut t: blood_ecs.Transform| -> () {
+        t.position.x = t.position.x + 1.0
+    })
+}
+
+priv fn queue_spawn_one(mut w: blood_ecs.World, _dt: f32) {
+    if blood_ecs.World.frame(w) == 0u64 {
+        let _ = w.spawn_tv(tf(1.0, 0.0, 0.0), vel(0.0, 0.0, 0.0))
+    }
+}
+
+priv fn boost_tv_one(mut w: blood_ecs.World, _dt: f32) {
+    w.for_each_transform_velocity(|mut t: blood_ecs.Transform, _v: blood_ecs.Velocity| -> () {
+        t.position.x = t.position.x + 1.0
+    })
+}
+
+test "App runs systems in registration order and advances frame deterministically" {
+    let app = blood_ecs.App.new()
+    let e = app.world.spawn_transform(tf(3.0, 0.0, 0.0))
+    app.add_system(order_double)
+    app.add_system(order_add_one)
+    assert blood_ecs.App.system_count(app) == 2u64
+    assert blood_ecs.App.frame(app) == 0u64
+    app.step(1.0)
+    assert blood_ecs.App.frame(app) == 1u64
+    assert blood_ecs.World.frame(app.world) == 1u64
+    assert app.world.get_transform(e) is .Some(t) && t.position.x == 7.0
+
+    // Reverse registration order gives the opposite composition.
+    let app2 = blood_ecs.App.new()
+    let e2 = app2.world.spawn_transform(tf(3.0, 0.0, 0.0))
+    app2.add_system(order_add_one)
+    app2.add_system(order_double)
+    app2.step(1.0)
+    assert app2.world.get_transform(e2) is .Some(t2) && t2.position.x == 8.0
+    assert blood_ecs.App.frame(app2) == 1u64
+}
+
+test "sync runs after every system so later systems see earlier structural changes" {
+    let app = blood_ecs.App.new()
+    app.add_system(queue_spawn_one)
+    app.add_system(boost_tv_one)
+    app.step(0.5)
+    // Spawn from system 1 is materialized before system 2 and boosted from 1 to 2.
+    let arches = blood_ecs.World.archetypes_view(app.world)
+    let found = 0u64
+    for ai in 0..arches.len() {
+        let a = arches[ai]
+        if a.signature == (blood_ecs.COMP_TRANSFORM | blood_ecs.COMP_VELOCITY) {
+            for row in 0..a.entity_count() {
+                if a.transform_at(row) is .Some(t) && t.position.x == 2.0 {
+                    found += 1u64
+                }
+            }
+        }
+    }
+    assert found == 1u64
+
+    let app_rev = blood_ecs.App.new()
+    app_rev.add_system(boost_tv_one)
+    app_rev.add_system(queue_spawn_one)
+    app_rev.step(0.5)
+    let arches2 = blood_ecs.World.archetypes_view(app_rev.world)
+    let found2 = 0u64
+    for ai in 0..arches2.len() {
+        let a = arches2[ai]
+        if a.signature == (blood_ecs.COMP_TRANSFORM | blood_ecs.COMP_VELOCITY) {
+            for row in 0..a.entity_count() {
+                if a.transform_at(row) is .Some(t) && t.position.x == 1.0 {
+                    found2 += 1u64
+                }
+            }
+        }
+    }
+    assert found2 == 1u64
+}
+
+priv fn probe_deferred_system(mut w: blood_ecs.World, _dt: f32) {
+    let _spawned = w.spawn_tvb(tf(7.0, 0.0, 0.0), vel(1.0, 0.0, 0.0), half(0.5, 0.5, 0.5))
+    let all: Vec<blood_ecs.Entity> = Vec.new()
+    w.for_each_entity_transform(|e: blood_ecs.Entity, _t: blood_ecs.Transform| -> () {
+        all.push(e)
+    })
+    for e in all {
+        if !w.has_velocity(e) {
+            let _ = w.add_velocity(e, vel(0.25, 0.0, 0.0))
+        }
+    }
+    let pending = blood_ecs.World.pending_commands(w)
+    let inside = blood_ecs.World.in_system(w)
+    w.for_each_transform(|mut t: blood_ecs.Transform| -> () {
+        t.position.y = if inside { 3.0 } else { -3.0 }
+        t.position.z = if pending > 0u64 { 7.0 } else { -7.0 }
+    })
+}
+
+test "structural commands requested by a system are deferred until sync" {
+    let w = blood_ecs.World.new()
+    let sentinel = w.spawn_transform(tf(1.0, 0.0, 0.0))
+    let before_arches = blood_ecs.World.archetype_count(w)
+    assert blood_ecs.World.pending_commands(w) == 0u64
+
+    blood_ecs.World.run_system(mut w, probe_deferred_system, 0.25)
+    // probe_deferred queued one spawn + one add_velocity = 2 commands, and saw in_system=true.
+    assert blood_ecs.World.pending_commands(w) == 0u64
+    assert !blood_ecs.World.in_system(w)
+    assert blood_ecs.World.alive_count(w) == 2u64
+    assert blood_ecs.World.archived_entity_count(w) == 2u64
+    assert blood_ecs.World.archetype_count(w) == before_arches + 2u64
+    assert blood_ecs.World.has_velocity(w, sentinel)
+    assert blood_ecs.World.get_velocity(w, sentinel) is .Some(v) && v.linear.x == 0.25
+    assert blood_ecs.World.get_transform(w, sentinel) is .Some(t) && t.position.x == 1.0 && t.position.y == 3.0 && t.position.z == 7.0
+
+    let sig7 = blood_ecs.COMP_TRANSFORM | blood_ecs.COMP_VELOCITY | blood_ecs.COMP_BOUNDS
+    assert count_for_signature(w, sig7) == 1u64
+    if find_archetype(w, sig7) is .Some(ai) {
+        let arches = blood_ecs.World.archetypes_view(w)
+        assert arches[ai].transform_at(0u64) is .Some(tv) && tv.position.x == 7.0
+    } else {
+        assert false
+    }
+    assert invariants_hold(w)
+}
+
+priv fn queue_spawn_and_despawn(mut w: blood_ecs.World, _dt: f32) {
+    let e = w.spawn_tvb(tf(1.0, 0.0, 0.0), vel(1.0, 0.0, 0.0), half(0.5, 0.5, 0.5))
+    let _ = w.despawn(e)
+}
+
+priv fn queue_bounds_then_remove_transform(mut w: blood_ecs.World, _dt: f32) {
+    // Target all existing Transform entities: add bounds, then remove velocity (if any).
+    let all: Vec<blood_ecs.Entity> = Vec.new()
+    w.for_each_entity_transform(|e: blood_ecs.Entity, _t: blood_ecs.Transform| -> () {
+        all.push(e)
+    })
+    for e in all {
+        let _ = w.add_bounds(e, half(0.25, 0.25, 0.25))
+        let _ = w.remove_velocity(e)
+    }
+}
+
+test "FIFO command order handles spawn+despawn in one system" {
+    let w = blood_ecs.World.new()
+    blood_ecs.World.run_system(mut w, queue_spawn_and_despawn, 0.1)
+    assert blood_ecs.World.alive_count(w) == 0u64
+    assert blood_ecs.World.archived_entity_count(w) == 0u64
+    assert blood_ecs.World.pending_commands(w) == 0u64
+    // The slot was recycled with a bumped generation, so a fresh spawn is stale-checked.
+    let e = w.spawn_empty()
+    assert e.generation == 2u32
+    assert invariants_hold(w)
+}
+
+test "queued add and remove in one system apply in FIFO order" {
+    let w = blood_ecs.World.new()
+    let e = w.spawn_tv(tf(1.0, 2.0, 3.0), vel(4.0, 5.0, 6.0))
+    blood_ecs.World.run_system(mut w, queue_bounds_then_remove_transform, 0.1)
+    assert blood_ecs.World.component_mask(w, e) is .Some(mask) && mask == (blood_ecs.COMP_TRANSFORM | blood_ecs.COMP_BOUNDS)
+    assert x_of(w, e) == 1.0
+    assert blood_ecs.World.get_velocity(w, e) is .None
+    assert blood_ecs.World.get_bounds(w, e) is .Some(b) && b.half_extents.x == 0.25
+    assert invariants_hold(w)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation hot loops
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn hot_loops_zero_alloc(mut w: blood_ecs.World) -> bool {
+    blood_ecs.World.integrate_velocity(mut w, 0.5)
+    blood_ecs.World.update_bounds(mut w)
+    let ok = blood_ecs.World.alive_count(w) == 64u64
+    ok
+}
+
+test "integrate_velocity and update_bounds allocate zero heap memory" {
+    let w = blood_ecs.World.new()
+    for i in 0..64u64 {
+        let fi = i.to_f32()
+        let _ = w.spawn_tvb(tf(fi, 0.0, 0.0), vel(1.0, 2.0, 3.0), half(0.5, 0.5, 0.5))
+    }
+    // First call warms nothing; loops themselves must stay allocation-free.
+    assert hot_loops_zero_alloc(mut w)
+    assert x_of(w, w.spawn_empty()) == -9999.0
+}
+
+// ---------------------------------------------------------------------------
+// Property tests: generational recycling and structural invariants
+// ---------------------------------------------------------------------------
+
+priv fn prop_generations(mut t: std.Tape) -> bool {
+    let w = blood_ecs.World.new()
+    let first = w.spawn_empty()
+    let handles: Vec<blood_ecs.Entity> = Vec.new()
+    handles.push(first)
+    let cycles = t.uint_span(1u64, 32u64)
+    let current = first
+    for _ in 0..cycles {
+        if !blood_ecs.World.is_alive(w, current) {
+            return false
+        }
+        if !blood_ecs.World.despawn(mut w, current) {
+            return false
+        }
+        if blood_ecs.World.is_alive(w, current) {
+            return false
+        }
+        if blood_ecs.World.despawn(mut w, current) {
+            return false
+        }
+        let next = w.spawn_empty()
+        if next.index != first.index {
+            return false
+        }
+        if next.generation == current.generation {
+            return false
+        }
+        if next.generation != current.generation + 1u32 {
+            return false
+        }
+        handles.push(next)
+        current = next
+        if !invariants_hold(w) {
+            return false
+        }
+    }
+    let n = handles.len()
+    for i in 0..n - 1u64 {
+        let stale = ent_at(handles, i)
+        if blood_ecs.World.is_alive(w, stale) {
+            return false
+        }
+        if blood_ecs.World.get_transform(w, stale) is .Some(_) {
+            return false
+        }
+        if blood_ecs.World.despawn(mut w, stale) {
+            return false
+        }
+    }
+    blood_ecs.World.is_alive(w, current)
+        && blood_ecs.World.alive_count(w) == 1u64
+        && blood_ecs.World.archived_entity_count(w) == 1u64
+        && invariants_hold(w)
+}
+
+priv fn rand_mask(mut t: std.Tape) -> u32 {
+    let choices: [u32; 8] = [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32]
+    choices[t.pick(8u64)]
+}
+
+priv fn bundle_for(mask: u32, x: f32) -> blood_ecs.SpawnBundle {
+    let b = blood_ecs.SpawnBundle {}
+    if (mask & blood_ecs.COMP_TRANSFORM) != 0u32 {
+        b.set_transform(tf(x, 1.0, -1.0))
+    }
+    if (mask & blood_ecs.COMP_VELOCITY) != 0u32 {
+        b.set_velocity(vel(0.5, -0.25, 1.0))
+    }
+    if (mask & blood_ecs.COMP_BOUNDS) != 0u32 {
+        b.set_bounds(half(0.5, 0.75, 1.0))
+    }
+    b
+}
+
+priv fn prop_structural_fuzz(mut t: std.Tape) -> bool {
+    let w = blood_ecs.World.new()
+    let live: Vec<blood_ecs.Entity> = Vec.new()
+    let dead: Vec<blood_ecs.Entity> = Vec.new()
+    let ops = t.uint_span(4u64, 48u64)
+    for _ in 0..ops {
+        let action = t.pick(6u64)
+        if action == 0u64 || live.len() == 0u64 {
+            let mask = rand_mask(mut t)
+            let x = t.uint_span(0u64, 32u64).to_f32()
+            let e = w.spawn(bundle_for(mask, x))
+            live.push(e)
+        } else if action == 1u64 {
+            let idx = t.pick(live.len())
+            if live.try_remove(idx) is .Some(e) {
+                if !blood_ecs.World.despawn(mut w, e) {
+                    return false
+                }
+                dead.push(e)
+            }
+        } else if action == 2u64 {
+            let idx = t.pick(live.len())
+            let e = ent_at(live, idx)
+            let comp = t.pick(3u64)
+            let x = t.uint_span(0u64, 32u64).to_f32()
+            let ok = if comp == 0u64 {
+                blood_ecs.World.add_transform(mut w, e, tf(x, 2.0, 3.0))
+            } else if comp == 1u64 {
+                blood_ecs.World.add_velocity(mut w, e, vel(x, -1.0, 0.5))
+            } else {
+                blood_ecs.World.add_bounds(mut w, e, half(0.5, 1.0, 2.0))
+            }
+            if !ok {
+                return false
+            }
+        } else if action == 3u64 {
+            let idx = t.pick(live.len())
+            let e = ent_at(live, idx)
+            let comp = t.pick(3u64)
+            let ok = if comp == 0u64 {
+                blood_ecs.World.remove_transform(mut w, e)
+            } else if comp == 1u64 {
+                blood_ecs.World.remove_velocity(mut w, e)
+            } else {
+                blood_ecs.World.remove_bounds(mut w, e)
+            }
+            if !ok {
+                return false
+            }
+        } else if action == 4u64 {
+            blood_ecs.World.integrate_velocity(mut w, 0.25)
+            blood_ecs.World.update_bounds(mut w)
+        } else {
+            blood_ecs.World.sync(mut w)
+        }
+        if !invariants_hold(w) {
+            return false
+        }
+    }
+    if live.len() != blood_ecs.World.alive_count(w) {
+        return false
+    }
+    for i in 0..live.len() {
+        let e = ent_at(live, i)
+        if !blood_ecs.World.is_alive(w, e) {
+            return false
+        }
+    }
+    for i in 0..dead.len() {
+        let e = ent_at(dead, i)
+        if blood_ecs.World.is_alive(w, e) {
+            return false
+        }
+        if blood_ecs.World.get_transform(w, e) is .Some(_) {
+            return false
+        }
+        if blood_ecs.World.get_velocity(w, e) is .Some(_) {
+            return false
+        }
+        if blood_ecs.World.get_bounds(w, e) is .Some(_) {
+            return false
+        }
+    }
+    invariants_hold(w)
+}
+
+test "property: generational handles and structural invariants" {
+    verify.property(name: "ecs_generations", seed: 0x51a7_0001u64, trials: 48u64, shrink_replays: 256u64) { mut t =>
+        prop_generations(mut t)
+    }
+    verify.property(name: "ecs_structural_fuzz", seed: 0x51a7_0002u64, trials: 64u64, shrink_replays: 256u64) { mut t =>
+        prop_structural_fuzz(mut t)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Property test: movement and bounds match per-row arithmetic
+// ---------------------------------------------------------------------------
+
+priv fn prop_movement(mut t: std.Tape) -> bool {
+    let w = blood_ecs.World.new()
+    let n = t.uint_span(1u64, 24u64)
+    let dt = t.uint_span(0u64, 8u64).to_f32() * 0.25
+    let handles: Vec<blood_ecs.Entity> = Vec.new()
+    let expected_pos: Vec<blood_math.Vec3> = Vec.new()
+    let expected_bounds: Vec<blood_math.Aabb> = Vec.new()
+    let has_bounds: Vec<bool> = Vec.new()
+    let has_velocity: Vec<bool> = Vec.new()
+    for i in 0..n {
+        let x = t.uint_span(0u64, 16u64).to_f32() - 8.0
+        let y = t.uint_span(0u64, 16u64).to_f32() - 8.0
+        let z = t.uint_span(0u64, 16u64).to_f32() - 8.0
+        let p0 = v3(x, y, z)
+        let v = v3(t.uint_span(0u64, 8u64).to_f32() - 4.0, t.uint_span(0u64, 8u64).to_f32() - 4.0, t.uint_span(0u64, 8u64).to_f32() - 4.0)
+        let with_v = (t.pick(2u64) == 0u64)
+        let with_b = (t.pick(2u64) == 0u64)
+        let h = v3(0.25 + t.uint_span(0u64, 4u64).to_f32() * 0.25, 0.5, 1.0)
+        let bundle = blood_ecs.SpawnBundle {}
+        bundle.set_transform(blood_ecs.Transform.at(p0))
+        if with_v {
+            bundle.set_velocity(blood_ecs.Velocity.from_linear(v))
+        }
+        if with_b {
+            bundle.set_bounds(blood_ecs.Bounds { half_extents: h })
+        }
+        let e = w.spawn(bundle)
+        handles.push(e)
+        let p1 = if with_v { p0.add(v.scale(dt)) } else { p0 }
+        expected_pos.push(p1)
+        if with_b {
+            expected_bounds.push(blood_math.Aabb.from_center_half_extents(p1, h))
+        } else {
+            expected_bounds.push(blood_math.Aabb.EMPTY)
+        }
+        has_bounds.push(with_b)
+        has_velocity.push(with_v)
+    }
+    blood_ecs.World.integrate_velocity(mut w, dt)
+    blood_ecs.World.update_bounds(mut w)
+    for i in 0..n {
+        let e = ent_at(handles, i)
+        if blood_ecs.World.get_transform(w, e) is .Some(tf1) {
+            if tf1.position != expected_pos[i] {
+                return false
+            }
+        } else {
+            return false
+        }
+        if has_velocity[i] {
+            if blood_ecs.World.get_velocity(w, e) is .None { return false }
+        } else if blood_ecs.World.get_velocity(w, e) is .Some(_) {
+            return false
+        }
+        if has_bounds[i] {
+            if blood_ecs.World.get_bounds(w, e) is .Some(b) {
+                if b.aabb != expected_bounds[i] {
+                    return false
+                }
+            } else {
+                return false
+            }
+        } else if blood_ecs.World.get_bounds(w, e) is .Some(_) {
+            return false
+        }
+    }
+    invariants_hold(w)
+}
+
+test "property: movement and bounds updates match exact per-entity arithmetic" {
+    verify.property(name: "ecs_movement", seed: 0x51a7_0003u64, trials: 64u64, shrink_replays: 256u64) { mut t =>
+        prop_movement(mut t)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Property test: migration preserves untouched components
+// ---------------------------------------------------------------------------
+
+priv fn same_optional_transform(w: blood_ecs.World, e: blood_ecs.Entity, want: blood_ecs.Transform) -> bool {
+    if blood_ecs.World.get_transform(w, e) is .Some(v) {
+        v == want
+    } else {
+        false
+    }
+}
+
+priv fn prop_migration_preserves(mut t: std.Tape) -> bool {
+    let w = blood_ecs.World.new()
+    let t0 = tf(
+        t.uint_span(0u64, 10u64).to_f32(),
+        t.uint_span(0u64, 10u64).to_f32(),
+        t.uint_span(0u64, 10u64).to_f32(),
+    )
+    let v0 = vel(
+        t.uint_span(0u64, 10u64).to_f32(),
+        t.uint_span(0u64, 10u64).to_f32(),
+        t.uint_span(0u64, 10u64).to_f32(),
+    )
+    let b0 = half(
+        0.25,
+        0.5 + t.uint_span(0u64, 4u64).to_f32() * 0.25,
+        1.0,
+    )
+    let e = w.spawn_tvb(t0, v0, b0)
+
+    // Remove the three components in a random order, checking the survivors.
+    let remaining = blood_ecs.COMP_ALL
+    for _ in 0..3u64 {
+        let bits: Vec<u32> = Vec.new()
+        if (remaining & blood_ecs.COMP_TRANSFORM) != 0u32 { bits.push(blood_ecs.COMP_TRANSFORM) }
+        if (remaining & blood_ecs.COMP_VELOCITY) != 0u32 { bits.push(blood_ecs.COMP_VELOCITY) }
+        if (remaining & blood_ecs.COMP_BOUNDS) != 0u32 { bits.push(blood_ecs.COMP_BOUNDS) }
+        let bit = bits[t.pick(bits.len())]
+        let ok = if bit == blood_ecs.COMP_TRANSFORM {
+            blood_ecs.World.remove_transform(mut w, e)
+        } else if bit == blood_ecs.COMP_VELOCITY {
+            blood_ecs.World.remove_velocity(mut w, e)
+        } else {
+            blood_ecs.World.remove_bounds(mut w, e)
+        }
+        if !ok {
+            return false
+        }
+        if (blood_ecs.World.component_mask(w, e) ?? 99u32) != (remaining & (blood_ecs.COMP_ALL - bit)) {
+            return false
+        }
+        if (remaining & blood_ecs.COMP_TRANSFORM) != 0u32 && bit != blood_ecs.COMP_TRANSFORM {
+            if !same_optional_transform(w, e, t0) {
+                return false
+            }
+        }
+        if (remaining & blood_ecs.COMP_VELOCITY) != 0u32 && bit != blood_ecs.COMP_VELOCITY {
+            if blood_ecs.World.get_velocity(w, e) is .Some(vv) {
+                if vv != v0 { return false }
+            } else {
+                return false
+            }
+        }
+        if (remaining & blood_ecs.COMP_BOUNDS) != 0u32 && bit != blood_ecs.COMP_BOUNDS {
+            if blood_ecs.World.get_bounds(w, e) is .Some(bb) {
+                if bb != b0 { return false }
+            } else {
+                return false
+            }
+        }
+        remaining = remaining & (blood_ecs.COMP_ALL - bit)
+        if !invariants_hold(w) {
+            return false
+        }
+    }
+    if blood_ecs.World.component_mask(w, e) is .Some(m) {
+        if m != 0u32 { return false }
+    } else {
+        return false
+    }
+
+    // Re-add in random order with fresh values and verify each preserved afterward.
+    let new_t = tf(11.0, 12.0, 13.0)
+    let new_v = vel(14.0, 15.0, 16.0)
+    let new_b = half(2.0, 3.0, 4.0)
+    let added = 0u32
+    for _ in 0..3u64 {
+        let bits: Vec<u32> = Vec.new()
+        if (added & blood_ecs.COMP_TRANSFORM) == 0u32 { bits.push(blood_ecs.COMP_TRANSFORM) }
+        if (added & blood_ecs.COMP_VELOCITY) == 0u32 { bits.push(blood_ecs.COMP_VELOCITY) }
+        if (added & blood_ecs.COMP_BOUNDS) == 0u32 { bits.push(blood_ecs.COMP_BOUNDS) }
+        let bit = bits[t.pick(bits.len())]
+        let ok = if bit == blood_ecs.COMP_TRANSFORM {
+            blood_ecs.World.add_transform(mut w, e, new_t)
+        } else if bit == blood_ecs.COMP_VELOCITY {
+            blood_ecs.World.add_velocity(mut w, e, new_v)
+        } else {
+            blood_ecs.World.add_bounds(mut w, e, new_b)
+        }
+        if !ok {
+            return false
+        }
+        added = added | bit
+        if (blood_ecs.World.component_mask(w, e) ?? 99u32) != added {
+            return false
+        }
+        if (added & blood_ecs.COMP_TRANSFORM) != 0u32 && !same_optional_transform(w, e, new_t) {
+            return false
+        }
+        if (added & blood_ecs.COMP_VELOCITY) != 0u32 {
+            if blood_ecs.World.get_velocity(w, e) is .Some(vv) {
+                if vv != new_v { return false }
+            } else {
+                return false
+            }
+        }
+        if (added & blood_ecs.COMP_BOUNDS) != 0u32 {
+            if blood_ecs.World.get_bounds(w, e) is .Some(bb) {
+                if bb != new_b { return false }
+            } else {
+                return false
+            }
+        }
+        if !invariants_hold(w) {
+            return false
+        }
+    }
+    invariants_hold(w)
+}
+
+test "property: archetype migration preserves untouched components" {
+    verify.property(name: "ecs_migration", seed: 0x51a7_0004u64, trials: 64u64, shrink_replays: 256u64) { mut t =>
+        prop_migration_preserves(mut t)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1,000-frame deterministic headless simulation
+// ---------------------------------------------------------------------------
+
+priv fn sim_promote(mut w: blood_ecs.World, _dt: f32) {
+    let frame = blood_ecs.World.frame(w)
+    if frame != 5u64 && frame != 7u64 {
+        return
+    }
+    let all: Vec<blood_ecs.Entity> = Vec.new()
+    w.for_each_entity_transform(|e: blood_ecs.Entity, _t: blood_ecs.Transform| -> () {
+        all.push(e)
+    })
+    if frame == 5u64 {
+        // Stationary transform-only entities gain bounds (sentinel + frame-0 spawn).
+        for e in all {
+            if !w.has_velocity(e) && !w.has_bounds(e) {
+                let _ = w.add_bounds(e, half(0.25, 0.25, 0.25))
+            }
+        }
+    } else {
+        // The moving bounds entity at x=20 gains velocity and later leaves the arena.
+        for e in all {
+            if w.has_bounds(e) && !w.has_velocity(e) {
+                if w.get_transform(e) is .Some(t) {
+                    if t.position.x >= 10.0 {
+                        let _ = w.add_velocity(e, vel(0.5, 0.0, 0.0))
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn sim_movement(mut w: blood_ecs.World, dt: f32) {
+    blood_ecs.World.integrate_velocity(mut w, dt)
+}
+
+priv fn sim_bounds(mut w: blood_ecs.World, _dt: f32) {
+    blood_ecs.World.update_bounds(mut w)
+}
+
+priv fn sim_cull(mut w: blood_ecs.World, _dt: f32) {
+    let doomed: Vec<blood_ecs.Entity> = Vec.new()
+    w.for_each_entity_transform_bounds(|e: blood_ecs.Entity, t: blood_ecs.Transform, _b: blood_ecs.Bounds| -> () {
+        if t.position.x > 120.0 {
+            doomed.push(e)
+        }
+    })
+    for e in doomed {
+        let _ = w.despawn(e)
+    }
+}
+
+priv fn sim_spawn(mut w: blood_ecs.World, _dt: f32) {
+    let frame = blood_ecs.World.frame(w)
+    if frame >= 1000u64 {
+        return
+    }
+    let ff = frame.to_f32()
+    if (frame % 40u64) == 0u64 {
+        let _ = w.spawn_transform(tf(-5.0 - ff * 0.125, 1.0, 0.0))
+    }
+    if (frame % 60u64) == 0u64 {
+        let _ = w.spawn_tv(tf(0.0, 2.0, 0.0), vel(0.25, 0.0, 0.0))
+    }
+    if (frame % 20u64) == 0u64 {
+        let _ = w.spawn_tvb(
+            tf(-10.0 + ff * 0.01, ff * 0.001, 0.0),
+            vel(1.0, 0.0, 0.0),
+            half(0.5, 0.5, 0.5),
+        )
+    }
+}
+
+priv fn run_simulation() -> u64 needs { std.r#test.Asserts } {
+    let app = blood_ecs.App.new()
+    let sentinel = app.world.spawn_transform(tf(-10.0, 0.0, 0.0))
+    let mover_tv = app.world.spawn_tv(tf(0.0, 0.0, 0.0), vel(1.0, 0.0, 0.0))
+    let mover_tvb = app.world.spawn_tvb(tf(0.0, 0.0, 0.0), vel(2.0, 0.0, 0.0), half(0.5, 0.5, 0.5))
+    let mover_tv_neg = app.world.spawn_tv(tf(0.0, 0.0, 0.0), vel(-1.0, 0.0, 0.0))
+    let mover_tb = app.world.spawn_tvb(tf(20.0, 0.0, 0.0), vel(0.0, 0.0, 0.0), half(0.5, 0.5, 0.5))
+    // Remove velocity from mover_tb so it starts as Transform+Bounds only (promoted at frame 7).
+    assert blood_ecs.World.remove_velocity(mut app.world, mover_tb)
+    let empty = app.world.spawn_empty()
+
+    app.add_system(sim_promote)
+    app.add_system(sim_movement)
+    app.add_system(sim_bounds)
+    app.add_system(sim_cull)
+    app.add_system(sim_spawn)
+    assert blood_ecs.App.system_count(app) == 5u64
+
+    for _ in 0..1000u64 {
+        app.step(0.5)
+    }
+
+    assert blood_ecs.App.frame(app) == 1000u64
+    assert blood_ecs.World.frame(app.world) == 1000u64
+    assert blood_ecs.World.pending_commands(app.world) == 0u64
+    assert !blood_ecs.World.in_system(app.world)
+    assert invariants_hold(app.world)
+    assert blood_ecs.World.archetype_count(app.world) == 5u64
+    assert blood_ecs.World.alive_count(app.world) == 58u64
+    assert blood_ecs.World.archived_entity_count(app.world) == 58u64
+
+    // Exact archetype population: empty(1), Transform(24), Transform+Velocity(19),
+    // Transform+Bounds(2), all three(12).
+    assert count_for_signature(app.world, 0u32) == 1u64
+    assert count_for_signature(app.world, blood_ecs.COMP_TRANSFORM) == 24u64
+    assert count_for_signature(app.world, blood_ecs.COMP_TRANSFORM | blood_ecs.COMP_VELOCITY) == 19u64
+    assert count_for_signature(app.world, blood_ecs.COMP_TRANSFORM | blood_ecs.COMP_BOUNDS) == 2u64
+    assert count_for_signature(app.world, blood_ecs.COMP_ALL) == 12u64
+
+    // Stationary entities unchanged; moving transform+velocity entities hit exact positions.
+    assert blood_ecs.World.get_transform(app.world, sentinel) is .Some(ts)
+        && ts.position.x == -10.0 && ts.position.y == 0.0 && ts.position.z == 0.0
+    let sentinel_box = blood_math.Aabb.from_center_half_extents(v3(-10.0, 0.0, 0.0), v3(0.25, 0.25, 0.25))
+    assert blood_ecs.World.get_bounds(app.world, sentinel) is .Some(bs) && bs.aabb == sentinel_box
+    assert blood_ecs.World.get_transform(app.world, mover_tv) is .Some(tv)
+        && tv.position.x == 500.0 && tv.position.y == 0.0 && tv.position.z == 0.0
+    assert blood_ecs.World.get_transform(app.world, mover_tv_neg) is .Some(tn)
+        && tn.position.x == -500.0
+    assert blood_ecs.World.is_alive(app.world, empty)
+    assert blood_ecs.World.get_transform(app.world, empty) is .None
+    assert blood_ecs.World.get_bounds(app.world, empty) is .None
+
+    // Culled entities are dead and their old handles stay stale; slots were recycled.
+    assert !blood_ecs.World.is_alive(app.world, mover_tvb)
+    assert !blood_ecs.World.is_alive(app.world, mover_tb)
+    assert blood_ecs.World.get_transform(app.world, mover_tvb) is .None
+    assert blood_ecs.World.get_bounds(app.world, mover_tvb) is .None
+    assert !blood_ecs.World.despawn(mut app.world, mover_tvb)
+    assert !blood_ecs.World.despawn(mut app.world, mover_tb)
+    assert !blood_ecs.World.add_velocity(mut app.world, mover_tvb, vel(1.0, 0.0, 0.0))
+    assert blood_ecs.World.location_of(app.world, mover_tvb) is .None
+    // At least one spawned entity recycled the first dead index (index 2) with a newer generation.
+    let recycled = 0u64
+    let arches = blood_ecs.World.archetypes_view(app.world)
+    for ai in 0..arches.len() {
+        for row in 0..arches[ai].entity_count() {
+            if arches[ai].entity_at(row) is .Some(e) && e.index == mover_tvb.index {
+                if e.generation > mover_tvb.generation {
+                    recycled += 1u64
+                }
+            }
+        }
+    }
+    assert recycled == 1u64
+    assert invariants_hold(app.world)
+    world_fingerprint(app.world)
+}
+
+test "1,000-frame headless simulation asserts exact deterministic game state" {
+    let h1 = run_simulation()
+    let h2 = run_simulation()
+    assert h1 == h2
+    assert h1 != 0u64
+}

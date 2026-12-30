@@ -1,0 +1,180 @@
+/// Hamilton quaternions `(x, y, z, w)` for 3D rotations.
+///
+/// Stored as a tightly packed 16-byte `@repr(C)` value type matching one SIMD lane group.
+/// Angles are radians and rotations follow the right-hand rule; `Quat.IDENTITY` is
+/// `(0, 0, 0, 1)`. Product order matches matrices: `a.mul(b)` applies `b` first, then `a`.
+namespace blood_math
+
+/// A 32-bit Hamilton quaternion (16 bytes, `@repr(C)`). Defaults to identity.
+@repr(C)
+@derive(Eq, Copy)
+pub struct Quat {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub z: f32 = 0.0
+    pub w: f32 = 1.0
+}
+
+pub const Quat.IDENTITY: Quat = Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+pub const Quat.ZERO: Quat = Quat { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+
+@inline
+pub fn Quat.from_xyzw(x: f32, y: f32, z: f32, w: f32) -> Quat { Quat { x, y, z, w } }
+
+/// Rotation of `angle` radians about `axis` (right-hand rule). A zero or non-finite axis
+/// yields `Quat.IDENTITY`.
+pub fn Quat.from_axis_angle(axis: Vec3, angle: f32) -> Quat {
+    let u = axis.normalize_or_zero()
+    if u.length_sq() == 0.0 { return Quat.IDENTITY }
+    let (s, c) = std.f32.sin_cos(angle * 0.5)
+    Quat { x: u.x * s, y: u.y * s, z: u.z * s, w: c }
+}
+
+@inline
+pub fn Quat.from_rotation_x(angle: f32) -> Quat { Quat.from_axis_angle(Vec3.X, angle) }
+
+@inline
+pub fn Quat.from_rotation_y(angle: f32) -> Quat { Quat.from_axis_angle(Vec3.Y, angle) }
+
+@inline
+pub fn Quat.from_rotation_z(angle: f32) -> Quat { Quat.from_axis_angle(Vec3.Z, angle) }
+
+@inline
+pub fn Quat.dot(a: Quat, b: Quat) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
+}
+
+@inline
+pub fn Quat.length_sq(q: Quat) -> f32 {
+    q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+}
+
+/// Euclidean length computed in `f64` to avoid intermediate `f32` overflow/underflow.
+@inline
+pub fn Quat.length(q: Quat) -> f32 {
+    let x = q.x.to_f64()
+    let y = q.y.to_f64()
+    let z = q.z.to_f64()
+    let w = q.w.to_f64()
+    std.f64.sqrt(x * x + y * y + z * z + w * w).to_f32()
+}
+
+@inline
+pub fn Quat.is_finite(q: Quat) -> bool {
+    std.f32.is_finite(q.x) && std.f32.is_finite(q.y) &&
+        std.f32.is_finite(q.z) && std.f32.is_finite(q.w)
+}
+
+@inline
+pub fn Quat.neg(q: Quat) -> Quat { Quat { x: -q.x, y: -q.y, z: -q.z, w: -q.w } }
+
+/// Hamilton conjugate: the inverse for a unit quaternion.
+@inline
+pub fn Quat.conjugate(q: Quat) -> Quat { Quat { x: -q.x, y: -q.y, z: -q.z, w: q.w } }
+
+/// Normalizes in `f64` (full precision, no overflow/underflow). Returns `.None` for zero or
+/// non-finite input.
+pub fn Quat.try_normalize(q: Quat) -> Option<Quat> {
+    if !q.is_finite() { return .None }
+    let x = q.x.to_f64()
+    let y = q.y.to_f64()
+    let z = q.z.to_f64()
+    let w = q.w.to_f64()
+    let len = std.f64.sqrt(x * x + y * y + z * z + w * w)
+    if !(len > 0.0) || !std.f64.is_finite(len) { return .None }
+    .Some(Quat {
+        x: (x / len).to_f32(),
+        y: (y / len).to_f32(),
+        z: (z / len).to_f32(),
+        w: (w / len).to_f32(),
+    })
+}
+
+/// Normalizes `q`, returning `Quat.IDENTITY` for zero or non-finite input.
+pub fn Quat.normalize_or_identity(q: Quat) -> Quat { q.try_normalize() ?? Quat.IDENTITY }
+
+/// Multiplicative inverse `conjugate(q) / |q|^2`; returns identity for zero or non-finite `q`.
+pub fn Quat.inverse(q: Quat) -> Quat {
+    if !q.is_finite() { return Quat.IDENTITY }
+    let n = q.x.to_f64() * q.x.to_f64() +
+        q.y.to_f64() * q.y.to_f64() +
+        q.z.to_f64() * q.z.to_f64() +
+        q.w.to_f64() * q.w.to_f64()
+    if !(n > 0.0) || !std.f64.is_finite(n) { return Quat.IDENTITY }
+    let inv = 1.0 / n
+    let c = q.conjugate()
+    Quat {
+        x: (c.x.to_f64() * inv).to_f32(),
+        y: (c.y.to_f64() * inv).to_f32(),
+        z: (c.z.to_f64() * inv).to_f32(),
+        w: (c.w.to_f64() * inv).to_f32(),
+    }
+}
+
+/// Hamilton product `a * b`: applies rotation `b` first, then `a`.
+@inline
+pub fn Quat.mul(a: Quat, b: Quat) -> Quat {
+    Quat {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+    }
+}
+
+/// Rotates vector `v` by quaternion `q` (unit quaternion expected; normalize first if unsure).
+@inline
+pub fn Quat.mul_vec3(q: Quat, v: Vec3) -> Vec3 {
+    let u = Vec3 { x: q.x, y: q.y, z: q.z }
+    let t = u.cross(v).scale(2.0)
+    v.add(t.scale(q.w)).add(u.cross(t))
+}
+
+/// Normalized linear interpolation along the shortest arc.
+pub fn Quat.nlerp(a: Quat, b: Quat, t: f32) -> Quat {
+    let an = a.normalize_or_identity()
+    let bn = b.normalize_or_identity()
+    if an.dot(bn) < 0.0 { bn = bn.neg() }
+    Quat {
+        x: std.f32.lerp(an.x, bn.x, t),
+        y: std.f32.lerp(an.y, bn.y, t),
+        z: std.f32.lerp(an.z, bn.z, t),
+        w: std.f32.lerp(an.w, bn.w, t),
+    }.normalize_or_identity()
+}
+
+/// Spherical linear interpolation along the shortest arc. Falls back to [[Quat.nlerp]] for
+/// nearly parallel inputs, and renormalizes so unit inputs stay unit.
+pub fn Quat.slerp(a: Quat, b: Quat, t: f32) -> Quat {
+    let an = a.normalize_or_identity()
+    let bn = b.normalize_or_identity()
+    let cos = an.dot(bn)
+    if cos < 0.0 {
+        cos = -cos
+        bn = bn.neg()
+    }
+    if cos > 0.9995 {
+        return Quat {
+            x: std.f32.lerp(an.x, bn.x, t),
+            y: std.f32.lerp(an.y, bn.y, t),
+            z: std.f32.lerp(an.z, bn.z, t),
+            w: std.f32.lerp(an.w, bn.w, t),
+        }.normalize_or_identity()
+    }
+    let c = std.f32.min(cos, 1.0)
+    let theta = std.f32.acos(c)
+    let sin_theta = std.f32.sin(theta)
+    if !(sin_theta > 0.0) || !std.f32.is_finite(sin_theta) { return an }
+    let s0 = std.f32.sin((1.0 - t) * theta) / sin_theta
+    let s1 = std.f32.sin(t * theta) / sin_theta
+    Quat {
+        x: an.x * s0 + bn.x * s1,
+        y: an.y * s0 + bn.y * s1,
+        z: an.z * s0 + bn.z * s1,
+        w: an.w * s0 + bn.w * s1,
+    }.normalize_or_identity()
+}
+
+/// Rotation matrix equivalent to this quaternion (non-unit input is normalized first).
+@inline
+pub fn Quat.to_mat4(q: Quat) -> Mat4 { Mat4.from_quat(q) }
