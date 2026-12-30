@@ -116,15 +116,15 @@ demo: mode=RenderMode.Visibility visible_instances=25 triangles=300
 
 ## Use the packages in your own project
 
-The workspace packages can be fetched from this repository at tag `v0.1.0`.
+The workspace packages can be fetched from this repository at tag `v0.2.0`.
 `blood pkg add` resolves the sibling packages (`blood_math`, `blood_ecs`,
 `blood_gltf`) automatically from the same tag.
 
 ```sh
-blood pkg add github:Xover-Official/blood@v0.1.0 --path blood_math
-blood pkg add github:Xover-Official/blood@v0.1.0 --path blood_ecs
-blood pkg add github:Xover-Official/blood@v0.1.0 --path blood_gltf
-blood pkg add github:Xover-Official/blood@v0.1.0 --path blood_render --allow-ffi
+blood pkg add github:Xover-Official/blood@v0.2.0 --path blood_math
+blood pkg add github:Xover-Official/blood@v0.2.0 --path blood_ecs
+blood pkg add github:Xover-Official/blood@v0.2.0 --path blood_gltf
+blood pkg add github:Xover-Official/blood@v0.2.0 --path blood_render --allow-ffi
 ```
 
 `blood_render` compiles native C and links `wgpu_native` and `xcb`, so it needs

@@ -468,13 +468,13 @@ blood run blood_render_demo        # requires DISPLAY
 Demo flags: `--headless`, `--out <png>`, `--forward` (Phase A),
 `--glb <path>`, `--angle <deg>` (orbit the camera around the grid).
 
-Packages from git tag `v0.1.0` (siblings resolve automatically):
+Packages from git tag `v0.2.0` (siblings resolve automatically):
 
 ```sh
-blood pkg add github:Xover-Official/blood@v0.1.0 --path blood_math
-blood pkg add github:Xover-Official/blood@v0.1.0 --path blood_ecs
-blood pkg add github:Xover-Official/blood@v0.1.0 --path blood_gltf
-blood pkg add github:Xover-Official/blood@v0.1.0 --path blood_render --allow-ffi
+blood pkg add github:Xover-Official/blood@v0.2.0 --path blood_math
+blood pkg add github:Xover-Official/blood@v0.2.0 --path blood_ecs
+blood pkg add github:Xover-Official/blood@v0.2.0 --path blood_gltf
+blood pkg add github:Xover-Official/blood@v0.2.0 --path blood_render --allow-ffi
 ```
 
 `blood_render_demo` needs `caps: [.Fs, .Env, .Stdio]` and `allow_ffi: true` on
