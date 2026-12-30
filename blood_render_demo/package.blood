@@ -13,10 +13,10 @@ Package {
     caps: [.Fs, .Env, .Stdio]
     test_caps: []
     deps: [
-        Dep { name: "blood_render", source: .Path { path: "../blood_render" }, allow_ffi: true },
-        Dep { name: "blood_ecs", source: .Path { path: "../blood_ecs" } },
-        Dep { name: "blood_math", source: .Path { path: "../blood_math" } },
-        Dep { name: "blood_gltf", source: .Path { path: "../blood_gltf" } },
+        Dep { name: "blood_render", allow_ffi: true },
+        Dep { name: "blood_ecs" },
+        Dep { name: "blood_math" },
+        Dep { name: "blood_gltf" },
         Dep { name: "image", source: .Blood }
     ]
 }

@@ -12,5 +12,5 @@ Package {
             libs: ["wgpu_native", "xcb", "m"]
         }
     }
-    deps: [Dep { name: "image", source: .Blood }, Dep { name: "blood_math", source: .Path { path: "../blood_math" } }, Dep { name: "blood_ecs", source: .Path { path: "../blood_ecs" } }, Dep { name: "blood_gltf", source: .Path { path: "../blood_gltf" } }]
+    deps: [Dep { name: "image", source: .Blood }, Dep { name: "blood_math" }, Dep { name: "blood_ecs" }, Dep { name: "blood_gltf" }]
 }

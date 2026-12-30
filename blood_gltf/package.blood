@@ -9,6 +9,6 @@ Package {
     test_caps: [.Fs]
     deps: [
         Dep { name: "image", source: .Blood }
-        Dep { name: "blood_math", source: .Path { path: "../blood_math" } }
+        Dep { name: "blood_math" }
     ]
 }
