@@ -144,6 +144,11 @@ typedef struct {
     WGPUBuffer mesh_buf;
     WGPUBuffer indirect_buf;
     WGPUBuffer uniform_buf;
+    WGPUBuffer joint_buf;
+    WGPUBuffer skin_joints_buf;
+    WGPUBuffer skin_weights_buf;
+    uint64_t joint_capacity;
+    uint32_t n_joints;
     uint32_t n_vertices;
     uint32_t n_indices;
     uint32_t n_instances;
@@ -467,9 +472,10 @@ static bool br_configure_surface(BRenderer *r, uint32_t w, uint32_t h) {
 // ---------------------------------------------------------------------------
 
 static bool br_make_layouts(BRenderer *r) {
-    WGPUBindGroupLayoutEntry e[8];
+    WGPUBindGroupLayoutEntry e[11];
     memset(e, 0, sizeof(e));
-    // Group 0, render passes: uniform, vertices, instances, materials, 3 texture arrays, sampler.
+    // Group 0, render passes: uniform, vertices, instances, materials, 3 texture arrays,
+    // sampler, joint matrices, skin joints, skin weights.
     e[0].binding = 0u;
     e[0].visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment;
     e[0].buffer.type = WGPUBufferBindingType_Uniform;
@@ -491,10 +497,15 @@ static bool br_make_layouts(BRenderer *r) {
     e[7].binding = 7u;
     e[7].visibility = WGPUShaderStage_Fragment;
     e[7].sampler.type = WGPUSamplerBindingType_Filtering;
+    for (uint32_t b = 8u; b <= 10u; b++) {
+        e[b].binding = b;
+        e[b].visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment;
+        e[b].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
+    }
 
     WGPUBindGroupLayoutDescriptor ld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
     ld.label = br_sv("render_bgl");
-    ld.entryCount = 8u;
+    ld.entryCount = 11u;
     ld.entries = e;
     r->render_bgl = wgpuDeviceCreateBindGroupLayout(r->device, &ld);
     if (!r->render_bgl) return false;
@@ -690,7 +701,7 @@ static bool br_make_pipelines(BRenderer *r) {
 static bool br_rebuild_render_bg(BRenderer *r) {
     if (!r->render_bgl || !r->uniform_buf) return false;
     if (r->render_bg) { wgpuBindGroupRelease(r->render_bg); r->render_bg = NULL; }
-    WGPUBindGroupEntry e[8];
+    WGPUBindGroupEntry e[11];
     memset(e, 0, sizeof(e));
     e[0].binding = 0u; e[0].buffer = r->uniform_buf; e[0].offset = 0u; e[0].size = sizeof(FrameGpu);
     e[1].binding = 1u; e[1].buffer = r->vertex_buf;   e[1].offset = 0u; e[1].size = WGPU_WHOLE_SIZE;
@@ -701,10 +712,13 @@ static bool br_rebuild_render_bg(BRenderer *r) {
         e[4u + t].textureView = r->tex_view[t];
     }
     e[7].binding = 7u; e[7].sampler = r->sampler;
+    e[8].binding = 8u; e[8].buffer = r->joint_buf; e[8].offset = 0u; e[8].size = WGPU_WHOLE_SIZE;
+    e[9].binding = 9u; e[9].buffer = r->skin_joints_buf; e[9].offset = 0u; e[9].size = WGPU_WHOLE_SIZE;
+    e[10].binding = 10u; e[10].buffer = r->skin_weights_buf; e[10].offset = 0u; e[10].size = WGPU_WHOLE_SIZE;
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     bgd.label = br_sv("render_bg");
     bgd.layout = r->render_bgl;
-    bgd.entryCount = 8u;
+    bgd.entryCount = 11u;
     bgd.entries = e;
     r->render_bg = wgpuDeviceCreateBindGroup(r->device, &bgd);
     return r->render_bg != NULL;
@@ -930,7 +944,11 @@ uint64_t blood_render_open(uint32_t width, uint32_t height, int32_t headless, co
     r->material_buf = br_make_buffer(r, WGPUBufferUsage_Storage, 4u, "materials");
     r->mesh_buf = br_make_buffer(r, WGPUBufferUsage_Storage, 4u, "meshes");
     r->indirect_buf = br_make_buffer(r, WGPUBufferUsage_Storage | WGPUBufferUsage_Indirect | WGPUBufferUsage_CopySrc, 4u, "indirect");
-    if (!r->uniform_buf || !r->vertex_buf || !r->index_buf || !r->instance_buf || !r->material_buf || !r->mesh_buf || !r->indirect_buf) {
+    r->joint_capacity = 16384u; // 256 joint matrices up front; grows on demand.
+    r->joint_buf = br_make_buffer(r, WGPUBufferUsage_Storage, r->joint_capacity, "joint_matrices");
+    r->skin_joints_buf = br_make_buffer(r, WGPUBufferUsage_Storage, 16u, "skin_joints");
+    r->skin_weights_buf = br_make_buffer(r, WGPUBufferUsage_Storage, 16u, "skin_weights");
+    if (!r->uniform_buf || !r->vertex_buf || !r->index_buf || !r->instance_buf || !r->material_buf || !r->mesh_buf || !r->indirect_buf || !r->joint_buf || !r->skin_joints_buf || !r->skin_weights_buf) {
         blood_render_close((uint64_t)(uintptr_t)r);
         return 0u;
     }
@@ -995,6 +1013,9 @@ void blood_render_close(uint64_t handle) {
     br_release_buffer(&r->mesh_buf);
     br_release_buffer(&r->indirect_buf);
     br_release_buffer(&r->uniform_buf);
+    br_release_buffer(&r->joint_buf);
+    br_release_buffer(&r->skin_joints_buf);
+    br_release_buffer(&r->skin_weights_buf);
     br_release_buffer(&r->readback_buf);
     br_release_buffer(&r->debug_buf);
     if (r->surface) {
@@ -1210,11 +1231,13 @@ int32_t blood_render_upload_textures(
 int32_t blood_render_upload_instances(
     uint64_t handle,
     const float *inst, size_t inst_f32_len,
-    const uint32_t *inst_mesh, size_t inst_len
+    const uint32_t *inst_mesh, size_t inst_len,
+    const uint32_t *inst_skin, size_t inst_skin_len
 ) {
     BRenderer *r = br_from_handle(handle);
     if (!r || inst_len > BR_MAX_INSTANCES) return -1;
-    if (inst_f32_len != inst_len * 24u || (inst_len > 0u && (!inst || !inst_mesh))) return -1;
+    if (inst_f32_len != inst_len * 24u || inst_skin_len != inst_len * 2u) return -1;
+    if (inst_len > 0u && (!inst || !inst_mesh || !inst_skin)) return -1;
 
     GpuInstance *sorted = (GpuInstance *)calloc(inst_len > 0u ? inst_len : 1u, sizeof(GpuInstance));
     uint32_t *sorted_mesh = (uint32_t *)calloc(inst_len > 0u ? inst_len : 1u, sizeof(uint32_t));
@@ -1270,8 +1293,9 @@ int32_t blood_render_upload_instances(
         for (int k = 0; k < 4; k++) g->sphere[k] = src[20 + k];
         g->mesh_mat[0] = m;
         g->mesh_mat[1] = r->mesh_meta && m < r->n_meshes ? r->mesh_meta[m].material : 0u;
-        g->mesh_mat[2] = 0u;
-        g->mesh_mat[3] = 0u;
+        // Skinning: z = first joint matrix, w = joint count (0 = static instance).
+        g->mesh_mat[2] = inst_skin[i * 2u];
+        g->mesh_mat[3] = inst_skin[i * 2u + 1u];
         sorted_mesh[dst] = m;
     }
 
@@ -1303,6 +1327,47 @@ int32_t blood_render_upload_instances(
     free(counts);
     free(next);
     return ok ? 0 : -1;
+}
+
+int32_t blood_render_upload_skin_vertices(
+    uint64_t handle,
+    const uint32_t *joints, size_t joints_len,
+    const float *weights, size_t weights_len,
+    uint32_t vertex_count
+) {
+    BRenderer *r = br_from_handle(handle);
+    if (!r) return -1;
+    if (joints_len != (size_t)vertex_count * 4u || weights_len != (size_t)vertex_count * 4u) return -1;
+    if (vertex_count == 0u) return 0;
+    if (!joints || !weights) return -1;
+    if (!br_upload_buffer(r, &r->skin_joints_buf, WGPUBufferUsage_Storage, joints,
+                          (uint64_t)joints_len * sizeof(uint32_t), "skin_joints")) return -1;
+    if (!br_upload_buffer(r, &r->skin_weights_buf, WGPUBufferUsage_Storage, weights,
+                          (uint64_t)weights_len * sizeof(float), "skin_weights")) return -1;
+    r->bindings_dirty = true;
+    return 0;
+}
+
+int32_t blood_render_upload_joint_matrices(
+    uint64_t handle,
+    const float *mats, size_t mats_len
+) {
+    BRenderer *r = br_from_handle(handle);
+    if (!r || mats_len % 16u != 0u) return -1;
+    if (mats_len == 0u) return 0;
+    if (!mats) return -1;
+    uint64_t bytes = (uint64_t)mats_len * sizeof(float);
+    if (!r->joint_buf || bytes > r->joint_capacity) {
+        uint64_t cap = bytes > 16384u ? bytes : 16384u;
+        br_release_buffer(&r->joint_buf);
+        r->joint_buf = br_make_buffer(r, WGPUBufferUsage_Storage, cap, "joint_matrices");
+        if (!r->joint_buf) { r->joint_capacity = 0u; return -1; }
+        r->joint_capacity = cap;
+        r->bindings_dirty = true;
+    }
+    wgpuQueueWriteBuffer(r->queue, r->joint_buf, 0u, mats, (size_t)bytes);
+    r->n_joints = (uint32_t)(mats_len / 16u);
+    return 0;
 }
 
 void blood_render_set_camera(

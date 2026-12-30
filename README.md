@@ -24,6 +24,10 @@
   normals, tangents, UVs, metallic-roughness PBR materials, decoded PNG/JPEG
   textures, scene-node instances, skins (joints + inverse bind matrices) and
   animation channels.
+- **Skeletal animation on the GPU** — `JOINTS_0` / `WEIGHTS_0` and node
+  hierarchies feed linear-blend skinning in the vertex and resolve shaders.
+  `Scene.update_animation` samples a clip (translation, rotation, scale) and
+  uploads joint matrices for the next frame.
 - **Two render paths (`blood_render`)**
   - **Phase A — Forward:** instanced Cook-Torrance PBR draws with one directional
     light, packed 2D-array textures, and one shared material bind group.
@@ -87,7 +91,7 @@ Run these commands from the repository root.
 ```sh
 export BLOOD_CC="$PWD/wgpu-clang"
 
-# Typecheck and run the whole workspace (45 tests: math, ECS, glTF, render)
+# Typecheck and run the whole workspace (47 tests: math, ECS, glTF, render)
 blood check
 blood test
 
@@ -226,18 +230,19 @@ Full signatures, invariants and code patterns for AI agents are in
 - **`blood_ecs`** — `World` (archetype storage, deferred structural commands,
   `sync`), `Transform`, `Velocity`, `Bounds`, `SpawnBundle`, `Entity`, queries.
 - **`blood_gltf`** — `load_glb(bytes) -> GlbModel fails { GlbError }` with
-  `GlbMesh`, `GlbMaterial`, `GlbInstance`, `GlbSkin`, `GlbAnimation`.
+  `GlbMesh`, `GlbMaterial`, `GlbInstance`, `GlbSkin`, `GlbAnimation`,
+  `GlbNode`, `GlbRig`, `rig_skin_matrices`, `rig_animation_duration`.
 - **`blood_render`** — `Renderer` (`open`, `open_headless`, `close`, `resize`,
   `poll`, `width`, `height`, `set_camera`, `render`, `read_pixels`,
-  `debug_visible`), `RenderMode.{Forward, Visibility}`, `Scene`
-  (`new`, `add_model`, `add_model_geometry`, `add_instance`, `add_ecs`,
-  `upload`).
+  `debug_visible`, `set_joint_matrices`), `RenderMode.{Forward, Visibility}`,
+  `Scene` (`new`, `add_model`, `add_model_geometry`, `add_instance`,
+  `add_ecs`, `upload`, `update_animation`, `animation_duration`, `rig_count`).
 
 ## Testing and CI
 
 - `blood check` typechecks the workspace.
-- `blood test` runs 45 tests: 17 `blood_math`, 21 `blood_ecs`, 1 `blood_gltf`,
-  6 `blood_render` (including GPU renders on headless Vulkan).
+- `blood test` runs 47 tests: 17 `blood_math`, 21 `blood_ecs`, 1 `blood_gltf`,
+  8 `blood_render` (including GPU renders on headless Vulkan).
 - `.github/workflows/ci.yml` installs Blood 0.0.27, Clang 19, XCB headers,
   wgpu-native v29 and lavapipe on Ubuntu 24.04, then runs `blood check`,
   `blood test` (with `BLOOD_NO_VERDICT_CACHE=1`) and a headless demo render.
@@ -248,10 +253,10 @@ Full signatures, invariants and code patterns for AI agents are in
 |---|---|
 | `blood_math` vectors, quaternions, matrices, shapes | ✅ tested |
 | `blood_ecs` archetype world, components, queries | ✅ tested |
-| `blood_gltf` `.glb` meshes, PBR, textures, skins, animations (parse) | ✅ tested |
+| `blood_gltf` `.glb` meshes, PBR, textures, skins, animations | ✅ tested |
 | Forward instanced PBR renderer | ✅ tested headless + windowed path compiles |
 | GPU frustum culling + indirect draws + visibility buffer | ✅ tested |
-| GPU skeletal skinning and animation playback | ⬜ parsed only; not uploaded yet |
+| GPU skeletal skinning and animation playback | ✅ tested (4 weights/vertex, TRS clips) |
 | Shadow maps and image-based lighting | ⬜ not yet |
 | `blood_physics` (swept AABB, raycast) | ⬜ planned |
 | `blood_audio` (miniaudio wrapper) | ⬜ planned |
@@ -261,8 +266,10 @@ Full signatures, invariants and code patterns for AI agents are in
 
 - Window creation supports X11/XCB only. The windowed loop is not exercised in
   CI (no X server), but it compiles and links.
-- Skins and animations are parsed and exposed on `GlbModel`, but the GPU path
-  does not do skeletal skinning or animation playback yet.
+- Skinning supports up to 4 joint influences per vertex and LINEAR / STEP keys
+  (CUBICSPLINE is sampled through its key values, tangents are ignored).
+- Skinned instances use identity model matrices; joint matrices carry world
+  placement. The culling sphere stays at the rest mesh bounds.
 - No mipmaps, no IBL, one directional light, no MSAA, single color target.
 - `blood_ecs.Bounds` uses `blood_math.Aabb` internally; GPU culling uses the
   world-space bounding sphere derived from the transform and half extents.

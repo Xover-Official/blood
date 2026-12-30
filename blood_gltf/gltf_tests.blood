@@ -36,5 +36,17 @@ test "rigged glb parses skin joints, inverse bind matrices and animation channel
         assert ch.times[0] == 0.0f32 && ch.times[1] == 1.0f32
         assert ch.values.len() == 6u64
         assert ch.values[4] == 1.0f32
+
+        // Rest pose keeps the joint at its node translation (0, 0.5, 0).
+        let rest = model.skin_matrices(0u64, .None, 0.0)
+        assert rest.len() == 16u64
+        assert rest[13] == 0.5f32
+        // Animation "bob" moves the joint to (0, 1, 0) at t = 1.
+        assert model.animation_duration(0u64) == 1.0f32
+        let posed = model.skin_matrices(0u64, .Some(0u64), 1.0)
+        assert posed.len() == 16u64
+        assert posed[13] == 1.0f32
+        let half = model.skin_matrices(0u64, .Some(0u64), 0.5)
+        assert half[13] == 0.75f32
     }
 }

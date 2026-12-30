@@ -53,6 +53,9 @@ struct GpuMaterial {
 @group(0) @binding(5) var normal_tex: texture_2d_array<f32>;
 @group(0) @binding(6) var mr_tex: texture_2d_array<f32>;
 @group(0) @binding(7) var samp: sampler;
+@group(0) @binding(8) var<storage, read> joint_matrices: array<mat4x4<f32>>;
+@group(0) @binding(9) var<storage, read> skin_joints: array<vec4<u32>>;
+@group(0) @binding(10) var<storage, read> skin_weights: array<vec4<f32>>;
 
 // Group 1 is used by the visibility-buffer resolve pass only.
 @group(1) @binding(0) var vis_tex: texture_2d<u32>;
@@ -63,6 +66,48 @@ fn apply_normal(inst: GpuInstance, n: vec3<f32>) -> vec3<f32> {
         dot(inst.normal1.xyz, n),
         dot(inst.normal2.xyz, n),
     );
+}
+
+struct WorldVertex {
+    p: vec3<f32>,
+    n: vec3<f32>,
+    t: vec4<f32>,
+};
+
+// Transforms one vertex to world space. Skinned instances (mesh_mat.w > 0) blend up
+// to four joint matrices stored at mesh_mat.z; other instances use the model matrix.
+fn world_vertex(inst: GpuInstance, vid: u32, v: GpuVertex) -> WorldVertex {
+    var o: WorldVertex;
+    if (inst.mesh_mat.w == 0u) {
+        o.p = (inst.model * vec4<f32>(v.p.xyz, 1.0)).xyz;
+        o.n = apply_normal(inst, v.n.xyz);
+        o.t = vec4<f32>(apply_normal(inst, v.t.xyz), v.t.w);
+        return o;
+    }
+    let j = skin_joints[vid];
+    let w = skin_weights[vid];
+    let base = inst.mesh_mat.z;
+    let last = arrayLength(&joint_matrices) - 1u;
+    var m = mat4x4<f32>(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0));
+    var wsum = 0.0;
+    for (var i = 0u; i < 4u; i = i + 1u) {
+        let wi = w[i];
+        if (wi > 0.0) {
+            let idx = min(base + j[i], last);
+            m = m + joint_matrices[idx] * wi;
+            wsum = wsum + wi;
+        }
+    }
+    o.p = v.p.xyz;
+    o.n = v.n.xyz;
+    o.t = v.t;
+    if (wsum > 1e-6) {
+        let inv = 1.0 / wsum;
+        o.p = (m * vec4<f32>(v.p.xyz, 1.0)).xyz * inv;
+        o.n = (m * vec4<f32>(v.n.xyz, 0.0)).xyz * inv;
+        o.t = vec4<f32>((m * vec4<f32>(v.t.xyz, 0.0)).xyz * inv, v.t.w);
+    }
+    return o;
 }
 
 fn tonemap(c: vec3<f32>) -> vec3<f32> {
@@ -140,12 +185,13 @@ struct ForwardOut {
 fn vs_forward(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> ForwardOut {
     let v = vertices[vid];
     let inst = instances[iid];
-    let wp = inst.model * vec4<f32>(v.p.xyz, 1.0);
+    let sv = world_vertex(inst, vid, v);
+    let wp = vec4<f32>(sv.p, 1.0);
     var o: ForwardOut;
     o.position = frame.view_proj * wp;
-    o.world_pos = wp.xyz;
-    o.normal = apply_normal(inst, v.n.xyz);
-    o.tangent = vec4<f32>(apply_normal(inst, v.t.xyz), v.t.w);
+    o.world_pos = sv.p;
+    o.normal = sv.n;
+    o.tangent = sv.t;
     o.uv = v.uv.xy;
     o.tint = inst.tint;
     o.material_index = inst.mesh_mat.y;
@@ -171,7 +217,8 @@ struct VisOut {
 fn vs_vis(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> VisOut {
     let v = vertices[vid];
     let inst = instances[iid];
-    let wp = inst.model * vec4<f32>(v.p.xyz, 1.0);
+    let sv = world_vertex(inst, vid, v);
+    let wp = vec4<f32>(sv.p, 1.0);
     var o: VisOut;
     o.position = frame.view_proj * wp;
     o.ids = vec2<u32>(iid + 1u, vid / 3u);
@@ -230,9 +277,12 @@ fn fs_resolve(in: ResolveOut) -> @location(0) vec4<f32> {
     let v1 = vertices[tri * 3u + 1u];
     let v2 = vertices[tri * 3u + 2u];
 
-    let w0 = (inst.model * vec4<f32>(v0.p.xyz, 1.0));
-    let w1 = (inst.model * vec4<f32>(v1.p.xyz, 1.0));
-    let w2 = (inst.model * vec4<f32>(v2.p.xyz, 1.0));
+    let a0 = world_vertex(inst, tri * 3u + 0u, v0);
+    let a1 = world_vertex(inst, tri * 3u + 1u, v1);
+    let a2 = world_vertex(inst, tri * 3u + 2u, v2);
+    let w0 = vec4<f32>(a0.p, 1.0);
+    let w1 = vec4<f32>(a1.p, 1.0);
+    let w2 = vec4<f32>(a2.p, 1.0);
 
     let c0 = frame.view_proj * w0;
     let c1 = frame.view_proj * w1;
@@ -261,10 +311,8 @@ fn fs_resolve(in: ResolveOut) -> @location(0) vec4<f32> {
     let i2 = q2 / q_sum;
 
     let world_pos = w0.xyz * i0 + w1.xyz * i1 + w2.xyz * i2;
-    let n_local = v0.n.xyz * i0 + v1.n.xyz * i1 + v2.n.xyz * i2;
-    let normal = apply_normal(inst, n_local);
-    let tangent_local = v0.t.xyz * i0 + v1.t.xyz * i1 + v2.t.xyz * i2;
-    let tangent = vec4<f32>(apply_normal(inst, tangent_local), v0.t.w);
+    let normal = a0.n * i0 + a1.n * i1 + a2.n * i2;
+    let tangent = vec4<f32>(a0.t.xyz * i0 + a1.t.xyz * i1 + a2.t.xyz * i2, a0.t.w);
     let uv = v0.uv.xy * i0 + v1.uv.xy * i1 + v2.uv.xy * i2;
 
     let c = shade(inst.mesh_mat.y, world_pos, normal, uv, tangent, inst.tint);

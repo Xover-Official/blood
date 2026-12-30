@@ -41,6 +41,10 @@ pub struct GlbMesh {
     /// Local-space bounding sphere: center xyz, radius.
     pub sphere: [f32; 4] = [0.0, 0.0, 0.0, 0.0],
     pub name: str = "",
+    /// Four skin joint indices per vertex (all zero when the mesh has no skin weights).
+    pub joints: Vec<u32> = [],
+    /// Four skin weights per vertex (all zero when the mesh has no skin weights).
+    pub weights: Vec<f32> = [],
 }
 
 /// One default instance produced from a glTF scene node.
@@ -74,6 +78,23 @@ pub struct GlbAnimation {
     pub channels: Vec<GlbAnimationChannel> = [],
 }
 
+/// One glTF node: hierarchy link, default local TRS, and optional raw matrix.
+pub struct GlbNode {
+    pub parent: Option<u64> = .None,
+    pub children: Vec<u64> = [],
+    pub translation: blood_math.Vec3 = blood_math.Vec3.ZERO,
+    pub rotation: blood_math.Quat = blood_math.Quat.IDENTITY,
+    pub scale: blood_math.Vec3 = blood_math.Vec3.ONE,
+    pub matrix: Option<blood_math.Mat4> = .None,
+}
+
+/// Self-contained rig data for skeletal animation (no meshes or textures).
+pub struct GlbRig {
+    pub nodes: Vec<GlbNode> = [],
+    pub skins: Vec<GlbSkin> = [],
+    pub animations: Vec<GlbAnimation> = [],
+}
+
 /// Parsed GLB model.
 pub struct GlbModel {
     pub meshes: Vec<GlbMesh> = [],
@@ -82,6 +103,7 @@ pub struct GlbModel {
     pub instances: Vec<GlbInstance> = [],
     pub skins: Vec<GlbSkin> = [],
     pub animations: Vec<GlbAnimation> = [],
+    pub nodes: Vec<GlbNode> = [],
     pub name: str = "",
 }
 
@@ -112,6 +134,8 @@ priv struct JAttributeMap {
     @std.Json(rename: "NORMAL") normal: Option<u64>,
     @std.Json(rename: "TEXCOORD_0") texcoord0: Option<u64>,
     @std.Json(rename: "TANGENT") tangent: Option<u64>,
+    @std.Json(rename: "JOINTS_0") joints0: Option<u64>,
+    @std.Json(rename: "WEIGHTS_0") weights0: Option<u64>,
 }
 
 @derive(std.Json)
@@ -325,6 +349,36 @@ priv fn read_floats(g: JGltf, bin: [u8], idx: u64, comps: u64, mut out: Vec<f32>
     (count, ct)
 }
 
+/// Reads an integer accessor (u8, u16 or u32) as `count * comps` u32 values.
+priv fn read_uint_attr(g: JGltf, bin: [u8], idx: u64, comps: u64) -> Vec<u32> fails { GlbError } {
+    let span = accessor_span(g, bin, idx)?
+    let start = span[0]
+    let stride = span[1]
+    let count = span[2]
+    let acc = g.accessors[idx]
+    let ct = acc.component_type
+    let csize = comp_size(ct) ?? fail .BadAccessor { index: idx }
+    let out: Vec<u32> = Vec.with_capacity<u32>(count * comps)
+    let i: u64 = 0
+    while i < count {
+        let base = start + i * stride
+        let c: u64 = 0
+        while c < comps {
+            let off = base + c * csize
+            let val: u32 = match ct {
+                5121u32 => bin[off].to_u32(),
+                5123u32 => std.bytes.load_u16_le(bin, off).to_u32(),
+                5125u32 => rd_u32(bin, off),
+                _ => fail .BadAccessor { index: idx },
+            }
+            out.push(val)
+            c += 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
 priv fn read_indices(g: JGltf, bin: [u8], idx: u64) -> Vec<u32> fails { GlbError } {
     let span = accessor_span(g, bin, idx)?
     let start = span[0]
@@ -504,6 +558,20 @@ priv fn prim_to_mesh(g: JGltf, bin: [u8], prim: JPrimitive, material: u64, name:
     } else {
         false
     }
+    let joints_attr: Vec<u32> = Vec.new<u32>()
+    let weights_attr: Vec<f32> = Vec.new<f32>()
+    let has_skin = if prim.attributes.joints0 is .Some(ji) && prim.attributes.weights0 is .Some(wi) {
+        let jj = read_uint_attr(g, bin, ji, 4u64)?
+        let (_, _) = read_floats(g, bin, wi, 4u64, mut weights_attr)?
+        if jj.len() == vcount * 4u64 && weights_attr.len() == vcount * 4u64 {
+            joints_attr = jj
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    }
 
     let indices: Vec<u32> = if prim.indices is .Some(ii) {
         read_indices(g, bin, ii)?
@@ -520,6 +588,8 @@ priv fn prim_to_mesh(g: JGltf, bin: [u8], prim: JPrimitive, material: u64, name:
     let tri_count = indices.len() / 3u64
     let vertices: Vec<f32> = Vec.with_capacity<f32>(tri_count * 48u64)
     let out_indices: Vec<u32> = Vec.with_capacity<u32>(tri_count * 3u64)
+    let out_joints: Vec<u32> = Vec.with_capacity<u32>(tri_count * 12u64)
+    let out_weights: Vec<f32> = Vec.with_capacity<f32>(tri_count * 12u64)
 
     let min_x = 1.0e30f32
     let min_y = 1.0e30f32
@@ -581,6 +651,16 @@ priv fn prim_to_mesh(g: JGltf, bin: [u8], prim: JPrimitive, material: u64, name:
             vertices.push(tg[0]); vertices.push(tg[1]); vertices.push(tg[2]); vertices.push(tg[3])
             vertices.push(uv[0]); vertices.push(uv[1]); vertices.push(0.0); vertices.push(0.0)
             out_indices.push((t * 3u64 + k).to_u32())
+            if has_skin {
+                let jb = ci * 4u64
+                out_joints.push(joints_attr[jb]); out_joints.push(joints_attr[jb + 1u64])
+                out_joints.push(joints_attr[jb + 2u64]); out_joints.push(joints_attr[jb + 3u64])
+                out_weights.push(weights_attr[jb]); out_weights.push(weights_attr[jb + 1u64])
+                out_weights.push(weights_attr[jb + 2u64]); out_weights.push(weights_attr[jb + 3u64])
+            } else {
+                out_joints.push(0u32); out_joints.push(0u32); out_joints.push(0u32); out_joints.push(0u32)
+                out_weights.push(0.0f32); out_weights.push(0.0f32); out_weights.push(0.0f32); out_weights.push(0.0f32)
+            }
 
             if p[0] < min_x { min_x = p[0] }
             if p[1] < min_y { min_y = p[1] }
@@ -606,6 +686,8 @@ priv fn prim_to_mesh(g: JGltf, bin: [u8], prim: JPrimitive, material: u64, name:
         material,
         sphere: [cx, cy, cz, radius],
         name: name.clone(),
+        joints: out_joints,
+        weights: out_weights,
     })
 }
 
@@ -639,6 +721,56 @@ priv fn node_local(n: JNode) -> blood_math.Mat4 {
     blood_math.Mat4.from_scale_rotation_translation(scale, rotation, translation)
 }
 
+priv fn build_nodes(g: JGltf) -> Vec<GlbNode> {
+    let n = g.nodes.len()
+    let parents: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(n)
+    let i: u64 = 0u64
+    while i < n {
+        parents.push(.None)
+        i += 1u64
+    }
+    i = 0u64
+    while i < n {
+        for ch in g.nodes[i].children {
+            if ch < n {
+                parents[ch] = .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    let out: Vec<GlbNode> = Vec.with_capacity<GlbNode>(n)
+    i = 0u64
+    while i < n {
+        let jn = g.nodes[i]
+        let translation = vec3_from(jn.translation, 0.0, 0.0, 0.0)
+        let scale = vec3_from(jn.scale, 1.0, 1.0, 1.0)
+        let rotation = blood_math.Quat.IDENTITY
+        if jn.rotation is .Some(r) && r.len() >= 4u64 {
+            rotation = blood_math.Quat.from_xyzw(r[0], r[1], r[2], r[3])
+        }
+        let mat: Option<blood_math.Mat4> = if jn.matrix is .Some(m) && m.len() >= 16u64 {
+            .Some(blood_math.Mat4.from_cols(
+                blood_math.Vec4.new(m[0], m[1], m[2], m[3]),
+                blood_math.Vec4.new(m[4], m[5], m[6], m[7]),
+                blood_math.Vec4.new(m[8], m[9], m[10], m[11]),
+                blood_math.Vec4.new(m[12], m[13], m[14], m[15]),
+            ))
+        } else {
+            .None
+        }
+        out.push(GlbNode {
+            parent: parents[i],
+            children: jn.children.clone(),
+            translation,
+            rotation,
+            scale,
+            matrix: mat,
+        })
+        i += 1u64
+    }
+    out
+}
+
 priv fn build_instances(g: JGltf, meshes_per_primitive: [u64], primitive_offsets: [u64]) -> Vec<GlbInstance> {
     let out: Vec<GlbInstance> = Vec.new<GlbInstance>()
     if g.nodes.len() == 0u64 { return out }
@@ -669,8 +801,9 @@ priv fn build_instances(g: JGltf, meshes_per_primitive: [u64], primitive_offsets
             let count = meshes_per_primitive[mi]
             let first = primitive_offsets[mi]
             let p: u64 = 0
+            let inst_model = if node.skin is .Some(_) { blood_math.Mat4.IDENTITY } else { world }
             while p < count {
-                out.push(GlbInstance { mesh: first + p, transform: world, tint: [1.0, 1.0, 1.0, 1.0], skin: node.skin })
+                out.push(GlbInstance { mesh: first + p, transform: inst_model, tint: [1.0, 1.0, 1.0, 1.0], skin: node.skin })
                 p += 1u64
             }
         }
@@ -722,7 +855,8 @@ pub fn load_glb(bytes: [u8]) -> GlbModel fails { GlbError } {
     let instances = build_instances(g, meshes_per_primitive, primitive_offsets)
     let skins = decode_skins(g, bin)?
     let animations = decode_animations(g, bin)?
-    GlbModel { meshes, materials, images, instances, skins, animations }
+    let nodes = build_nodes(g)
+    GlbModel { meshes, materials, images, instances, skins, animations, nodes }
 }
 
 priv fn decode_skins(g: JGltf, bin: [u8]) -> Vec<GlbSkin> fails { GlbError } {
@@ -769,4 +903,222 @@ priv fn decode_animations(g: JGltf, bin: [u8]) -> Vec<GlbAnimation> fails { GlbE
         out.push(GlbAnimation { name: (anim.name ?? "").clone(), channels })
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// Skeletal rigs: animation sampling and skin matrices
+// ---------------------------------------------------------------------------
+
+priv fn mat4_from_vec(v: Vec<f32>) -> blood_math.Mat4 {
+    if v.len() < 16u64 { return blood_math.Mat4.IDENTITY }
+    blood_math.Mat4.from_cols(
+        blood_math.Vec4.new(v[0], v[1], v[2], v[3]),
+        blood_math.Vec4.new(v[4], v[5], v[6], v[7]),
+        blood_math.Vec4.new(v[8], v[9], v[10], v[11]),
+        blood_math.Vec4.new(v[12], v[13], v[14], v[15]),
+    )
+}
+
+priv fn mat4_from_slice(v: [f32], base: u64) -> blood_math.Mat4 {
+    if base + 16u64 > v.len() { return blood_math.Mat4.IDENTITY }
+    blood_math.Mat4.from_cols(
+        blood_math.Vec4.new(v[base], v[base + 1u64], v[base + 2u64], v[base + 3u64]),
+        blood_math.Vec4.new(v[base + 4u64], v[base + 5u64], v[base + 6u64], v[base + 7u64]),
+        blood_math.Vec4.new(v[base + 8u64], v[base + 9u64], v[base + 10u64], v[base + 11u64]),
+        blood_math.Vec4.new(v[base + 12u64], v[base + 13u64], v[base + 14u64], v[base + 15u64]),
+    )
+}
+
+/// Copies the rig-only parts (nodes, skins, animations) out of a parsed model.
+pub fn GlbModel.to_rig(m: GlbModel) -> GlbRig {
+    let nodes: Vec<GlbNode> = Vec.with_capacity<GlbNode>(m.nodes.len())
+    for n in m.nodes {
+        nodes.push(GlbNode {
+            parent: n.parent,
+            children: n.children.clone(),
+            translation: n.translation,
+            rotation: n.rotation,
+            scale: n.scale,
+            matrix: n.matrix,
+        })
+    }
+    let skins: Vec<GlbSkin> = Vec.with_capacity<GlbSkin>(m.skins.len())
+    for sk in m.skins {
+        skins.push(GlbSkin {
+            joints: sk.joints.clone(),
+            skeleton: sk.skeleton,
+            inverse_bind: sk.inverse_bind.clone(),
+        })
+    }
+    let animations: Vec<GlbAnimation> = Vec.with_capacity<GlbAnimation>(m.animations.len())
+    for a in m.animations {
+        let channels: Vec<GlbAnimationChannel> = Vec.with_capacity<GlbAnimationChannel>(a.channels.len())
+        for ch in a.channels {
+            channels.push(GlbAnimationChannel {
+                node: ch.node,
+                path: ch.path.clone(),
+                interpolation: ch.interpolation.clone(),
+                times: ch.times.clone(),
+                values: ch.values.clone(),
+            })
+        }
+        animations.push(GlbAnimation { name: a.name.clone(), channels })
+    }
+    GlbRig { nodes, skins, animations }
+}
+
+@derive(Copy, Eq)
+priv struct NodePose {
+    translation: blood_math.Vec3 = blood_math.Vec3.ZERO,
+    rotation: blood_math.Quat = blood_math.Quat.IDENTITY,
+    scale: blood_math.Vec3 = blood_math.Vec3.ONE,
+}
+
+priv fn pose_value_vec3(values: [f32], base: u64) -> blood_math.Vec3 {
+    if base + 3u64 > values.len() { return blood_math.Vec3.ZERO }
+    blood_math.Vec3.new(values[base], values[base + 1u64], values[base + 2u64])
+}
+
+priv fn pose_value_quat(values: [f32], base: u64) -> blood_math.Quat {
+    if base + 4u64 > values.len() { return blood_math.Quat.IDENTITY }
+    blood_math.Quat.from_xyzw(values[base], values[base + 1u64], values[base + 2u64], values[base + 3u64])
+}
+
+priv fn sample_vec3(times: [f32], values: [f32], interp: str, t: f32, fallback: blood_math.Vec3) -> blood_math.Vec3 {
+    let n = times.len()
+    if n == 0u64 { return fallback }
+    let cubic = interp == "CUBICSPLINE"
+    let stride = if cubic { 9u64 } else { 3u64 }
+    let off = if cubic { 3u64 } else { 0u64 }
+    if t <= times[0] { return pose_value_vec3(values, off) }
+    if t >= times[n - 1u64] { return pose_value_vec3(values, (n - 1u64) * stride + off) }
+    let i: u64 = 0u64
+    while i + 1u64 < n && times[i + 1u64] <= t { i += 1u64 }
+    if interp == "STEP" { return pose_value_vec3(values, i * stride + off) }
+    let t0 = times[i]
+    let t1 = times[i + 1u64]
+    let alpha = if t1 > t0 { (t - t0) / (t1 - t0) } else { 0.0 }
+    blood_math.Vec3.lerp(pose_value_vec3(values, i * stride + off), pose_value_vec3(values, (i + 1u64) * stride + off), alpha)
+}
+
+priv fn sample_quat(times: [f32], values: [f32], interp: str, t: f32, fallback: blood_math.Quat) -> blood_math.Quat {
+    let n = times.len()
+    if n == 0u64 { return fallback }
+    let cubic = interp == "CUBICSPLINE"
+    let stride = if cubic { 12u64 } else { 4u64 }
+    let off = if cubic { 4u64 } else { 0u64 }
+    if t <= times[0] { return pose_value_quat(values, off) }
+    if t >= times[n - 1u64] { return pose_value_quat(values, (n - 1u64) * stride + off) }
+    let i: u64 = 0u64
+    while i + 1u64 < n && times[i + 1u64] <= t { i += 1u64 }
+    if interp == "STEP" { return pose_value_quat(values, i * stride + off) }
+    let t0 = times[i]
+    let t1 = times[i + 1u64]
+    let alpha = if t1 > t0 { (t - t0) / (t1 - t0) } else { 0.0 }
+    blood_math.Quat.slerp(pose_value_quat(values, i * stride + off), pose_value_quat(values, (i + 1u64) * stride + off), alpha)
+}
+
+priv fn build_poses(rig: GlbRig, anim: Option<u64>, time: f32) -> Vec<NodePose> {
+    let poses: Vec<NodePose> = Vec.with_capacity<NodePose>(rig.nodes.len())
+    for n in rig.nodes {
+        poses.push(NodePose { translation: n.translation, rotation: n.rotation, scale: n.scale })
+    }
+    if anim is .Some(ai) && ai < rig.animations.len() {
+        let clip = rig.animations[ai]
+        for ch in clip.channels {
+            if ch.node is .Some(ni) && ni < poses.len() {
+                let p = poses[ni]
+                if ch.path == "translation" {
+                    p.translation = sample_vec3(ch.times.view_of(), ch.values.view_of(), ch.interpolation, time, p.translation)
+                } else if ch.path == "rotation" {
+                    p.rotation = sample_quat(ch.times.view_of(), ch.values.view_of(), ch.interpolation, time, p.rotation)
+                } else if ch.path == "scale" {
+                    p.scale = sample_vec3(ch.times.view_of(), ch.values.view_of(), ch.interpolation, time, p.scale)
+                }
+                poses[ni] = p
+            }
+        }
+    }
+    poses
+}
+
+priv fn pose_local(n: GlbNode, p: NodePose) -> blood_math.Mat4 {
+    if n.matrix is .Some(m) { return m }
+    blood_math.Mat4.from_scale_rotation_translation(p.scale, p.rotation, p.translation)
+}
+
+priv fn node_world(rig: GlbRig, poses: Vec<NodePose>, node: u64) -> blood_math.Mat4 {
+    let chain: Vec<u64> = Vec.new<u64>()
+    let cur = node
+    let depth: u64 = 0u64
+    while cur < rig.nodes.len() && depth < 128u64 {
+        chain.push(cur)
+        let parent = rig.nodes[cur].parent
+        if parent is .Some(pi) {
+            cur = pi
+            depth += 1u64
+        } else {
+            depth = 128u64
+        }
+    }
+    let world = blood_math.Mat4.IDENTITY
+    let j = chain.len()
+    while j > 0u64 {
+        let idx = j - 1u64
+        let nd = chain[idx]
+        world = blood_math.Mat4.mul(world, pose_local(rig.nodes[nd], poses[nd]))
+        j -= 1u64
+    }
+    world
+}
+
+/// Longest keyframe time over all channels of a clip (0 for an invalid index).
+pub fn rig_animation_duration(rig: GlbRig, anim_index: u64) -> f32 {
+    if anim_index >= rig.animations.len() { return 0.0 }
+    let clip = rig.animations[anim_index]
+    let best = 0.0f32
+    for ch in clip.channels {
+        let n = ch.times.len()
+        if n > 0u64 {
+            let last = ch.times[n - 1u64]
+            if last > best { best = last }
+        }
+    }
+    best
+}
+
+/// Samples `skin_index` at `time` (or rest pose when `anim` is `.None`).
+/// Returns column-major joint matrices `jointWorld * inverseBind`, 16 floats each.
+pub fn rig_skin_matrices(rig: GlbRig, skin_index: u64, anim: Option<u64>, time: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new<f32>()
+    if skin_index >= rig.skins.len() { return out }
+    let skin = rig.skins[skin_index]
+    let poses = build_poses(rig, anim, time)
+    let j: u64 = 0u64
+    while j < skin.joints.len() {
+        let node = skin.joints[j]
+        let world = if node < rig.nodes.len() { node_world(rig, poses, node) } else { blood_math.Mat4.IDENTITY }
+        let ibm = if (j + 1u64) * 16u64 <= skin.inverse_bind.len() {
+            mat4_from_slice(skin.inverse_bind.view_of(), j * 16u64)
+        } else {
+            blood_math.Mat4.IDENTITY
+        }
+        let sm = blood_math.Mat4.mul(world, ibm)
+        out.push(sm.x_axis.x); out.push(sm.x_axis.y); out.push(sm.x_axis.z); out.push(sm.x_axis.w)
+        out.push(sm.y_axis.x); out.push(sm.y_axis.y); out.push(sm.y_axis.z); out.push(sm.y_axis.w)
+        out.push(sm.z_axis.x); out.push(sm.z_axis.y); out.push(sm.z_axis.z); out.push(sm.z_axis.w)
+        out.push(sm.w_axis.x); out.push(sm.w_axis.y); out.push(sm.w_axis.z); out.push(sm.w_axis.w)
+        j += 1u64
+    }
+    out
+}
+
+/// Convenience: sample skin matrices straight from a parsed model.
+pub fn GlbModel.skin_matrices(m: GlbModel, skin_index: u64, anim: Option<u64>, time: f32) -> Vec<f32> {
+    rig_skin_matrices(m.to_rig(), skin_index, anim, time)
+}
+
+/// Convenience: clip length straight from a parsed model.
+pub fn GlbModel.animation_duration(m: GlbModel, anim_index: u64) -> f32 {
+    rig_animation_duration(m.to_rig(), anim_index)
 }

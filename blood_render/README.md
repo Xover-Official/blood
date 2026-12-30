@@ -62,9 +62,17 @@ BLOOD_CC=$HOME/was/wgpu-clang blood run blood_render_demo
 BLOOD_CC=$HOME/was/wgpu-clang blood run blood_render_demo -- --headless --out /tmp/demo.png [--forward] [--glb path] [--angle deg]
 ```
 
+## Skeletal animation
+
+`blood_gltf` parses `JOINTS_0` / `WEIGHTS_0`, node hierarchies, skins and TRS
+animation clips. `Scene.add_model` stores the rig and assigns joint-matrix ranges
+to skinned instances; `Scene.update_animation(r, rig, anim, time)` samples the
+clip and uploads the joint matrices. Vertex and resolve shaders run linear-blend
+skinning with up to 4 influences per vertex.
+
 ## Known limits
 
-- `.glb` skins and animations are parsed and exposed on `GlbModel`, but the GPU path does
-  not do skeletal skinning or animation playback yet.
 - Window creation supports X11/XCB only (same as `pkg/ui` Linux baseline).
-- No mipmaps, no IBL, one directional light, no MSAA, single color target.
+- Skinning: 4 weights per vertex, LINEAR / STEP keys (CUBICSPLINE tangents ignored),
+  culling sphere stays at the rest mesh bounds, skinned instances ignore `model`.
+- No shadow maps, no mipmaps, no IBL, one directional light, no MSAA, single color target.

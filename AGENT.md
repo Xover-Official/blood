@@ -221,9 +221,11 @@ GlbModel {
     name: str,
 }
 
-GlbMesh { vertices: Vec<f32>, indices: Vec<u32>, material: u64, sphere: [f32;4], name: str }
+GlbMesh { vertices: Vec<f32>, indices: Vec<u32>, material: u64, sphere: [f32;4], name: str,
+          joints: Vec<u32>, weights: Vec<f32> }
 // 16 floats per vertex: pos.xyz, 1, normal.xyz, 0, tangent.xyzw, uv.xy, 0, 0
 // Triangles are de-indexed: 3 unique vertices per triangle, indices are 0..count
+// joints / weights have 4 entries per vertex (all zero when the mesh has no skin)
 // sphere = local centre xyz + radius
 
 GlbMaterial {
@@ -237,10 +239,20 @@ GlbSkin { joints: Vec<u64>, skeleton: Option<u64>, inverse_bind: Vec<f32> }
 GlbAnimationChannel { node: Option<u64>, path: str, interpolation: str,
                       times: Vec<f32>, values: Vec<f32> }
 GlbAnimation { name: str, channels: Vec<GlbAnimationChannel> }
+GlbNode { parent: Option<u64>, children: Vec<u64>,
+          translation: Vec3, rotation: Quat, scale: Vec3, matrix: Option<Mat4> }
+GlbRig { nodes: Vec<GlbNode>, skins: Vec<GlbSkin>, animations: Vec<GlbAnimation> }
+
+GlbModel.to_rig(m) -> GlbRig              // copy rig-only data (no meshes/textures)
+GlbModel.skin_matrices(m, skin, anim: Option<u64>, time) -> Vec<f32>
+GlbModel.animation_duration(m, anim) -> f32
+rig_skin_matrices(rig, skin, anim: Option<u64>, time) -> Vec<f32>  // 16 floats per joint
+rig_animation_duration(rig, anim) -> f32
 ```
 
-Skins and animations are parsed and exposed, but the renderer does not yet
-apply GPU skinning or animation playback.
+`anim = .None` is the rest pose. Skin matrices are column-major
+`jointWorld * inverseBind` and already include the joint's world placement.
+LINEAR and STEP are exact; CUBICSPLINE uses the key values without tangents.
 
 ### 4.4 `blood_render`
 
@@ -261,6 +273,7 @@ Renderer.set_camera(r, view_proj: Mat4, eye: Vec3, light_dir: Vec3,
 Renderer.render(r, mode: RenderMode) -> bool
 Renderer.read_pixels(r) -> Vec<u8>         // headless only; RGBA8, w*h*4
 Renderer.debug_visible(r) -> (u32, u32)    // (visible instances, triangles); stalls GPU
+Renderer.set_joint_matrices(r, matrices: [f32]) -> bool // 16 floats per joint
 
 Scene.new() -> Scene
 Scene.add_model(s: Scene, m: GlbModel) -> ModelRef        // adds geometry + default instances
@@ -268,11 +281,14 @@ Scene.add_model_geometry(s: Scene, m: GlbModel) -> ModelRef // geometry only
 Scene.add_instance(s, mesh: u64, model: Mat4, tint: [f32;4])
 Scene.add_ecs(s, w: World, mesh: u64, tint: [f32;4]) -> u64  // one instance per Transform+Bounds
 Scene.upload(s: Scene, r: Renderer) -> bool
-Scene.mesh_count/instance_count/material_count/image_count(s) -> u64
+Scene.mesh_count/instance_count/material_count/image_count/rig_count(s) -> u64
 Scene.instance_at(s, index) -> SceneInstance
 transform_matrix(t: blood_ecs.Transform) -> Mat4
+Scene.update_animation(s, r, rig: u64, anim: u64, time: f32) -> bool
+Scene.animation_duration(s, rig: u64, anim: u64) -> f32
 ModelRef { first_mesh, mesh_count, first_instance, instance_count }
-SceneInstance { mesh, model, tint, sphere: Option<[f32;4]> }
+SceneInstance { mesh, model, tint, sphere: Option<[f32;4]>, skin_base: u64, skin_count: u64 }
+SkinInstance { rig, skin, base, count }   // internal record per animated skin
 
 // Required provide set for any program that renders:
 provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, blood_render.RenderSys } { … }
@@ -295,8 +311,14 @@ Renderer behavior:
   `read_pixels` after `render`.
 - Use `image.Image { w, h, pixels }` + `image.png_encode(img)?` +
   `std.sys.Fs.write(path, png)?` to save a headless frame.
-- The scene is static after upload. Dynamic instances or skeletal animation
-  require re-upload or new renderer features (not implemented yet).
+- Standard instances are a snapshot after `upload`. Skinned instances are the
+  exception: `Scene.add_model` stores the rig and rest-pose joint matrices, and
+  `Scene.update_animation(r, rig, anim, time)` resamples the clip and uploads
+  new joint matrices each frame.
+- `Scene.add_model_geometry` does not store a rig; use `Scene.add_model` for
+  animated skinned models or call `GlbModel.skin_matrices` yourself and
+  `Renderer.set_joint_matrices` with a scene whose instance skin base/count you
+  control.
 
 ## 5. Standard recipes
 
@@ -363,6 +385,33 @@ let img = image.Image { w: r.width(), h: r.height(), pixels: px }
 let png = image.png_encode(img)?
 std.sys.Fs.write("out.png", png)?
 ```
+
+### Play a skeletal animation clip
+
+```blood
+let bytes = std.sys.Fs.read("character.glb")?
+let model = blood_gltf.load_glb(bytes.view_of())?
+let scene = blood_render.Scene.new()
+let _ = scene.add_model(move model)     // stores rig 0 with rest pose
+
+let r = blood_render.Renderer.open("game", 960u32, 600u32) ?? blood_render.Renderer {}
+if r.handle == 0u64 { return 1u8 }
+defer r.close()
+if !scene.upload(r) { return 1u8 }
+
+let t = 0.0f32
+while (r.poll(16i32) & blood_render.EVENT_QUIT) == 0i32 {
+    t += 0.016
+    let dur = scene.animation_duration(0u64, 0u64)
+    let phase = if dur > 0.0 { t % dur } else { 0.0 }
+    let _ = scene.update_animation(r, 0u64, 0u64, phase)
+    // set_camera + render
+}
+```
+
+`Scene.update_animation` returns `false` for an invalid rig index. Loop all
+clips with `scene.rig_count()` / `model.animations.len()`. Skinned instances
+ignore their model matrix; joint matrices already place vertices in world space.
 
 ### Move an entity (ECS)
 
@@ -452,7 +501,8 @@ its `blood_render` dep (see `blood_render_demo/package.blood`). The
 
 ## 8. Current limits (do not assume these work)
 
-- No GPU skeletal skinning / animation playback (skins and animations only parse).
+- Skinning: up to 4 joint influences per vertex, LINEAR / STEP keys (CUBICSPLINE
+  uses key values only), skinned instance culling uses the rest mesh sphere.
 - No shadow maps, no IBL, no mipmaps, no MSAA.
 - One directional light. Forward and visibility paths share one shader module.
 - `IndirectFirstInstance` device feature is required for Phase B; the C layer

@@ -29,7 +29,9 @@ extern service RenderSys {
         height: u32,
         layers: u32,
     ) -> i32 = "blood_render_upload_textures";
-    fn upload_instances(handle: u64, instances: [f32], mesh: [u32]) -> i32 = "blood_render_upload_instances";
+    fn upload_instances(handle: u64, instances: [f32], mesh: [u32], skin: [u32]) -> i32 = "blood_render_upload_instances";
+    fn upload_skin_vertices(handle: u64, joints: [u32], weights: [f32], vertex_count: u32) -> i32 = "blood_render_upload_skin_vertices";
+    fn upload_joint_matrices(handle: u64, matrices: [f32]) -> i32 = "blood_render_upload_joint_matrices";
     fn set_camera(
         handle: u64,
         view_proj: [f32],
@@ -153,6 +155,12 @@ pub fn Renderer.read_pixels(r: Renderer) -> Vec<u8> needs { RenderSys } {
     let n = RenderSys.read_pixels(r.handle, out.slice_mut(0u64, len))
     if n <= 0i32 { out.clear() }
     out
+}
+
+/// Uploads skin joint matrices (16 floats per matrix, column-major) for skinned instances.
+/// Instances reference their matrices by `skin_base` / `skin_count` from `Scene`.
+pub fn Renderer.set_joint_matrices(r: Renderer, matrices: [f32]) -> bool needs { RenderSys } {
+    RenderSys.upload_joint_matrices(r.handle, matrices) == 0i32
 }
 
 /// Debug/test helper: reads back the indirect command buffer of the last Phase B frame.

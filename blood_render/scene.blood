@@ -10,6 +10,8 @@ pub struct SceneMesh {
     pub indices: Vec<u32>,
     pub material: u64 = 0,
     pub sphere: [f32; 4] = [0.0, 0.0, 0.0, 0.0],
+    pub joints: Vec<u32> = [],
+    pub weights: Vec<f32> = [],
 }
 
 /// One instance: mesh index, model transform and base-color tint.
@@ -21,6 +23,19 @@ pub struct SceneInstance {
     /// Optional world-space bounding sphere (center xyz, radius). When `.None`, the mesh's
     /// local sphere is transformed by `model`.
     pub sphere: Option<[f32; 4]> = .None,
+    /// First joint matrix in the scene joint buffer (0 when `skin_count` is 0).
+    pub skin_base: u64 = 0u64,
+    /// Number of joint matrices for this instance (0 = static, unskinned instance).
+    pub skin_count: u64 = 0u64,
+}
+
+/// One animated skin: which rig, which skin, and where its joint matrices live.
+@derive(Copy, Eq)
+pub struct SkinInstance {
+    pub rig: u64 = 0u64,
+    pub skin: u64 = 0u64,
+    pub base: u64 = 0u64,
+    pub count: u64 = 0u64,
 }
 
 /// Mesh and instance ranges added by one `Scene.add_model` call.
@@ -38,6 +53,9 @@ pub struct Scene {
     materials: Vec<blood_gltf.GlbMaterial> = [],
     images: Vec<image.Image> = [],
     instances: Vec<SceneInstance> = [],
+    rigs: Vec<blood_gltf.GlbRig> = [],
+    joints: Vec<f32> = [],
+    skin_instances: Vec<SkinInstance> = [],
 }
 
 pub fn Scene.new() -> Scene { Scene {} }
@@ -46,6 +64,7 @@ pub fn Scene.mesh_count(s: Scene) -> u64 { s.meshes.len() }
 pub fn Scene.instance_count(s: Scene) -> u64 { s.instances.len() }
 pub fn Scene.material_count(s: Scene) -> u64 { s.materials.len() }
 pub fn Scene.image_count(s: Scene) -> u64 { s.images.len() }
+pub fn Scene.rig_count(s: Scene) -> u64 { s.rigs.len() }
 
 /// Returns a copy of one packed scene instance (for inspection/debug).
 pub fn Scene.instance_at(s: Scene, index: u64) -> SceneInstance { s.instances[index] }
@@ -72,6 +91,12 @@ priv fn add_model_impl(mut s: Scene, move m: blood_gltf.GlbModel, with_defaults:
     let first_instance = s.instances.len()
     let material_total = m.materials.len()
 
+    // Keep rig data (nodes, skins, animations) when default instances may be skinned.
+    let rig_index = s.rigs.len()
+    if with_defaults && (m.skins.len() > 0u64 || m.animations.len() > 0u64) {
+        s.rigs.push(m.to_rig())
+    }
+
     for img in move m.images {
         s.images.push(move img)
     }
@@ -91,16 +116,39 @@ priv fn add_model_impl(mut s: Scene, move m: blood_gltf.GlbModel, with_defaults:
             indices: move mesh.indices,
             material,
             sphere: mesh.sphere,
+            joints: move mesh.joints,
+            weights: move mesh.weights,
         })
     }
     if with_defaults {
         for inst in move m.instances {
-            s.instances.push(SceneInstance {
-                mesh: inst.mesh + first_mesh,
-                model: inst.transform,
-                tint: inst.tint,
-                sphere: .None,
-            })
+            if inst.skin is .Some(skin_idx) && rig_index < s.rigs.len() {
+                let rig = s.rigs[rig_index]
+                let mats = blood_gltf.rig_skin_matrices(rig, skin_idx, .None, 0.0)
+                let base = s.joints.len()
+                let k: u64 = 0u64
+                while k < mats.len() {
+                    s.joints.push(mats[k])
+                    k += 1u64
+                }
+                let count = mats.len() / 16u64
+                s.instances.push(SceneInstance {
+                    mesh: inst.mesh + first_mesh,
+                    model: blood_math.Mat4.IDENTITY,
+                    tint: inst.tint,
+                    sphere: .None,
+                    skin_base: base,
+                    skin_count: count,
+                })
+                s.skin_instances.push(SkinInstance { rig: rig_index, skin: skin_idx, base, count })
+            } else {
+                s.instances.push(SceneInstance {
+                    mesh: inst.mesh + first_mesh,
+                    model: inst.transform,
+                    tint: inst.tint,
+                    sphere: .None,
+                })
+            }
         }
     }
     ModelRef {
@@ -295,6 +343,18 @@ pub fn Scene.upload(s: Scene, r: Renderer) -> bool needs { RenderSys } {
     let mr_tex = try { pack_texture_array(s, 2u32, mr_ids)? } catch { _ => return false }
     if RenderSys.upload_textures(r.handle, 2u32, mr_tex.pixels.view_of(), mr_tex.w, mr_tex.h, mr_tex.layers) != 0 { return false }
 
+    // Skin joints and weights (4 each per vertex, always present).
+    let vertex_total = all_verts.len() / 16u64
+    let all_joints: Vec<u32> = Vec.with_capacity<u32>(vertex_total * 4u64)
+    let all_weights: Vec<f32> = Vec.with_capacity<f32>(vertex_total * 4u64)
+    for mesh in s.meshes {
+        for j in mesh.joints { all_joints.push(j) }
+        for w in mesh.weights { all_weights.push(w) }
+    }
+    if RenderSys.upload_skin_vertices(r.handle, all_joints.view_of(), all_weights.view_of(), vertex_total.to_u32()) != 0 {
+        return false
+    }
+
     // Materials (16 floats + 4 layer indices each).
     let factors: Vec<f32> = Vec.with_capacity<f32>(s.materials.len() * 16u64)
     let layers: Vec<u32> = Vec.with_capacity<u32>(s.materials.len() * 4u64)
@@ -312,9 +372,10 @@ pub fn Scene.upload(s: Scene, r: Renderer) -> bool needs { RenderSys } {
     }
     if RenderSys.upload_materials(r.handle, factors.view_of(), layers.view_of()) != 0 { return false }
 
-    // Instances (24 floats + 1 mesh u32 each).
+    // Instances (24 floats + 1 mesh u32 + (skin base, joint count) each).
     let inst_f32: Vec<f32> = Vec.with_capacity<f32>(s.instances.len() * 24u64)
     let inst_mesh: Vec<u32> = Vec.with_capacity<u32>(s.instances.len())
+    let inst_skin: Vec<u32> = Vec.with_capacity<u32>(s.instances.len() * 2u64)
     for inst in s.instances {
         mat4_cols(inst.model, mut inst_f32)
         inst_f32.push(inst.tint[0]); inst_f32.push(inst.tint[1])
@@ -323,7 +384,37 @@ pub fn Scene.upload(s: Scene, r: Renderer) -> bool needs { RenderSys } {
         let world = if inst.sphere is .Some(sp) { sp } else { sphere_world(inst.model, local) }
         inst_f32.push(world[0]); inst_f32.push(world[1]); inst_f32.push(world[2]); inst_f32.push(world[3])
         inst_mesh.push(inst.mesh.to_u32())
+        inst_skin.push(inst.skin_base.to_u32())
+        inst_skin.push(inst.skin_count.to_u32())
     }
-    if RenderSys.upload_instances(r.handle, inst_f32.view_of(), inst_mesh.view_of()) != 0 { return false }
+    if RenderSys.upload_instances(r.handle, inst_f32.view_of(), inst_mesh.view_of(), inst_skin.view_of()) != 0 { return false }
+    if s.joints.len() > 0u64 {
+        if RenderSys.upload_joint_matrices(r.handle, s.joints.view_of()) != 0 { return false }
+    }
     true
+}
+
+/// Longest keyframe time of `anim_index` for a rig stored by the scene (0 if invalid).
+pub fn Scene.animation_duration(s: Scene, rig_index: u64, anim_index: u64) -> f32 {
+    if rig_index >= s.rigs.len() { return 0.0 }
+    blood_gltf.rig_animation_duration(s.rigs[rig_index], anim_index)
+}
+
+/// Samples one animation clip at `time` for every skinned instance of `rig_index`
+/// and uploads the new joint matrices to the renderer. Call once per frame before `render`.
+pub fn Scene.update_animation(mut s: Scene, r: Renderer, rig_index: u64, anim_index: u64, time: f32) -> bool needs { RenderSys } {
+    if rig_index >= s.rigs.len() { return false }
+    let rig = s.rigs[rig_index]
+    for si in s.skin_instances {
+        if si.rig == rig_index {
+            let mats = blood_gltf.rig_skin_matrices(rig, si.skin, .Some(anim_index), time)
+            let k: u64 = 0u64
+            let n = si.count * 16u64
+            while k < n && k < mats.len() {
+                s.joints[si.base + k] = mats[k]
+                k += 1u64
+            }
+        }
+    }
+    RenderSys.upload_joint_matrices(r.handle, s.joints.view_of()) == 0i32
 }
