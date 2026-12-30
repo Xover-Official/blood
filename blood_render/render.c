@@ -12,6 +12,7 @@
 #include <errno.h>
 #include <math.h>
 #include <poll.h>
+#include <stddef.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -78,13 +79,15 @@ typedef struct {
     float screen[4];       // width, height, 1/width, 1/height
     float frustum[6][4];   // xyz = normal, w = d
     uint32_t counts[4];    // instance count, mesh count, mode, 0
-} FrameGpu;                // 256 bytes
+    float shadow_vp[16];   // directional light view-projection (orthographic)
+    float shadow_params[4]; // x = bias, y = normal bias, z = strength, w = enabled
+} FrameGpu;                // 336 bytes
 
 _Static_assert(sizeof(GpuVertex) == 64, "GpuVertex must be 64 bytes");
 _Static_assert(sizeof(GpuInstance) == 160, "GpuInstance must be 160 bytes");
 _Static_assert(sizeof(GpuMaterial) == 64, "GpuMaterial must be 64 bytes");
 _Static_assert(sizeof(GpuMeshMeta) == 16, "GpuMeshMeta must be 16 bytes");
-_Static_assert(sizeof(FrameGpu) == 256, "FrameGpu must be 256 bytes");
+_Static_assert(sizeof(FrameGpu) == 336, "FrameGpu must be 336 bytes");
 
 typedef struct {
     uint32_t index_count;
@@ -135,6 +138,8 @@ typedef struct {
     WGPUTextureView depth_view;
     WGPUTexture vis_tex;
     WGPUTextureView vis_view;
+    WGPUTexture shadow_tex;
+    WGPUTextureView shadow_view;
 
     // Buffers
     WGPUBuffer vertex_buf;
@@ -160,6 +165,7 @@ typedef struct {
     uint32_t *mesh_group_first;
     uint32_t *mesh_group_count;
     uint32_t *inst_mesh;
+    uint32_t *inst_sorted_of_original;
     GpuInstance *instances_cpu;
 
     // Textures: kind 0 = baseColor (sRGB), 1 = normal, 2 = metallicRoughness
@@ -170,19 +176,23 @@ typedef struct {
 
     // Layouts, pipelines, bind groups
     WGPUBindGroupLayout render_bgl;
+    WGPUBindGroupLayout shadow_bgl;
     WGPUBindGroupLayout compute_bgl;
     WGPUBindGroupLayout vis_bgl;
     WGPUPipelineLayout forward_pl;
     WGPUPipelineLayout vis_pl;
     WGPUPipelineLayout resolve_pl;
+    WGPUPipelineLayout shadow_pl;
     WGPUPipelineLayout compute_pl;
     WGPUShaderModule sh_main;
     WGPUShaderModule sh_cull;
     WGPURenderPipeline forward_pipe;
+    WGPURenderPipeline shadow_pipe;
     WGPURenderPipeline vis_pipe;
     WGPURenderPipeline resolve_pipe;
     WGPUComputePipeline cull_pipe;
     WGPUBindGroup render_bg;
+    WGPUBindGroup shadow_bg;
     WGPUBindGroup compute_bg;
     WGPUBindGroup vis_bg;
     bool bindings_dirty;
@@ -194,6 +204,8 @@ typedef struct {
     float light_color[4];
     float ambient[3];
     bool camera_set;
+    float shadow_vp[16];
+    float shadow_params[4];
 
     // Readback
     WGPUBuffer readback_buf;
@@ -230,6 +242,7 @@ static void br_release_texture(WGPUTexture *t, WGPUTextureView *v) {
 
 static void br_release_bind_groups(BRenderer *r) {
     if (r->render_bg) { wgpuBindGroupRelease(r->render_bg); r->render_bg = NULL; }
+    if (r->shadow_bg) { wgpuBindGroupRelease(r->shadow_bg); r->shadow_bg = NULL; }
     if (r->compute_bg) { wgpuBindGroupRelease(r->compute_bg); r->compute_bg = NULL; }
     if (r->vis_bg) { wgpuBindGroupRelease(r->vis_bg); r->vis_bg = NULL; }
 }
@@ -472,10 +485,10 @@ static bool br_configure_surface(BRenderer *r, uint32_t w, uint32_t h) {
 // ---------------------------------------------------------------------------
 
 static bool br_make_layouts(BRenderer *r) {
-    WGPUBindGroupLayoutEntry e[11];
+    WGPUBindGroupLayoutEntry e[12];
     memset(e, 0, sizeof(e));
     // Group 0, render passes: uniform, vertices, instances, materials, 3 texture arrays,
-    // sampler, joint matrices, skin joints, skin weights.
+    // sampler, joint matrices, skin joints, skin weights, shadow map.
     e[0].binding = 0u;
     e[0].visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment;
     e[0].buffer.type = WGPUBufferBindingType_Uniform;
@@ -502,13 +515,23 @@ static bool br_make_layouts(BRenderer *r) {
         e[b].visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment;
         e[b].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
     }
+    e[11].binding = 11u;
+    e[11].visibility = WGPUShaderStage_Fragment;
+    e[11].texture.sampleType = WGPUTextureSampleType_Depth;
+    e[11].texture.viewDimension = WGPUTextureViewDimension_2D;
 
     WGPUBindGroupLayoutDescriptor ld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
     ld.label = br_sv("render_bgl");
-    ld.entryCount = 11u;
+    ld.entryCount = 12u;
     ld.entries = e;
     r->render_bgl = wgpuDeviceCreateBindGroupLayout(r->device, &ld);
     if (!r->render_bgl) return false;
+
+    // Shadow depth pass uses the same group 0 minus the shadow texture itself.
+    ld.label = br_sv("shadow_bgl");
+    ld.entryCount = 11u;
+    r->shadow_bgl = wgpuDeviceCreateBindGroupLayout(r->device, &ld);
+    if (!r->shadow_bgl) return false;
 
     // Group 0, compute culling: uniform, instances, mesh meta, indirect commands (read-write).
     WGPUBindGroupLayoutEntry ce[4];
@@ -564,6 +587,9 @@ static bool br_make_layouts(BRenderer *r) {
     if (!r->resolve_pl) return false;
 
     pld.bindGroupLayoutCount = 1u;
+    pld.bindGroupLayouts = &r->shadow_bgl;
+    r->shadow_pl = wgpuDeviceCreatePipelineLayout(r->device, &pld);
+    if (!r->shadow_pl) return false;
     pld.bindGroupLayouts = &r->compute_bgl;
     r->compute_pl = wgpuDeviceCreatePipelineLayout(r->device, &pld);
     if (!r->compute_pl) return false;
@@ -648,6 +674,20 @@ static bool br_make_pipelines(BRenderer *r) {
         if (!r->vis_pipe) return false;
     }
 
+    // Shadow depth pipeline (directional light, depth only)
+    {
+        WGPURenderPipelineDescriptor pd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+        pd.label = br_sv("shadow_pipeline");
+        pd.layout = r->shadow_pl;
+        pd.vertex.module = r->sh_main;
+        pd.vertex.entryPoint = br_sv("vs_shadow");
+        pd.primitive = prim;
+        pd.depthStencil = &ds;
+        pd.multisample = ms;
+        r->shadow_pipe = wgpuDeviceCreateRenderPipeline(r->device, &pd);
+        if (!r->shadow_pipe) return false;
+    }
+
     // Resolve pipeline (fullscreen triangle, shades visible pixels)
     {
         WGPUColorTargetState target = WGPU_COLOR_TARGET_STATE_INIT;
@@ -701,7 +741,7 @@ static bool br_make_pipelines(BRenderer *r) {
 static bool br_rebuild_render_bg(BRenderer *r) {
     if (!r->render_bgl || !r->uniform_buf) return false;
     if (r->render_bg) { wgpuBindGroupRelease(r->render_bg); r->render_bg = NULL; }
-    WGPUBindGroupEntry e[11];
+    WGPUBindGroupEntry e[12];
     memset(e, 0, sizeof(e));
     e[0].binding = 0u; e[0].buffer = r->uniform_buf; e[0].offset = 0u; e[0].size = sizeof(FrameGpu);
     e[1].binding = 1u; e[1].buffer = r->vertex_buf;   e[1].offset = 0u; e[1].size = WGPU_WHOLE_SIZE;
@@ -715,13 +755,20 @@ static bool br_rebuild_render_bg(BRenderer *r) {
     e[8].binding = 8u; e[8].buffer = r->joint_buf; e[8].offset = 0u; e[8].size = WGPU_WHOLE_SIZE;
     e[9].binding = 9u; e[9].buffer = r->skin_joints_buf; e[9].offset = 0u; e[9].size = WGPU_WHOLE_SIZE;
     e[10].binding = 10u; e[10].buffer = r->skin_weights_buf; e[10].offset = 0u; e[10].size = WGPU_WHOLE_SIZE;
+    e[11].binding = 11u; e[11].textureView = r->shadow_view;
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     bgd.label = br_sv("render_bg");
     bgd.layout = r->render_bgl;
-    bgd.entryCount = 11u;
+    bgd.entryCount = 12u;
     bgd.entries = e;
     r->render_bg = wgpuDeviceCreateBindGroup(r->device, &bgd);
-    return r->render_bg != NULL;
+    if (!r->render_bg) return false;
+    if (r->shadow_bg) { wgpuBindGroupRelease(r->shadow_bg); r->shadow_bg = NULL; }
+    bgd.label = br_sv("shadow_bg");
+    bgd.layout = r->shadow_bgl;
+    bgd.entryCount = 11u;
+    r->shadow_bg = wgpuDeviceCreateBindGroup(r->device, &bgd);
+    return r->shadow_bg != NULL;
 }
 
 static bool br_rebuild_compute_bg(BRenderer *r) {
@@ -937,6 +984,27 @@ uint64_t blood_render_open(uint32_t width, uint32_t height, int32_t headless, co
         wgpuQueueWriteTexture(r->queue, &dst, defaults[k], 4u, &layout, &size);
     }
 
+    // Shadow map: one 1024x1024 directional depth cascade.
+    {
+        WGPUTextureDescriptor sd = WGPU_TEXTURE_DESCRIPTOR_INIT;
+        sd.label = br_sv("shadow_map");
+        sd.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
+        sd.dimension = WGPUTextureDimension_2D;
+        sd.size = (WGPUExtent3D){ 1024u, 1024u, 1u };
+        sd.format = WGPUTextureFormat_Depth32Float;
+        sd.mipLevelCount = 1u;
+        sd.sampleCount = 1u;
+        r->shadow_tex = wgpuDeviceCreateTexture(r->device, &sd);
+        r->shadow_view = r->shadow_tex ? wgpuTextureCreateView(r->shadow_tex, NULL) : NULL;
+        if (!r->shadow_view) { blood_render_close((uint64_t)(uintptr_t)r); return 0u; }
+    }
+    r->shadow_params[0] = 0.002f;
+    r->shadow_params[1] = 0.05f;
+    r->shadow_params[2] = 0.75f;
+    r->shadow_params[3] = 0.0f;
+    memset(r->shadow_vp, 0, sizeof(r->shadow_vp));
+    for (int i = 0; i < 4; i++) r->shadow_vp[i * 4 + i] = 1.0f;
+
     r->uniform_buf = br_make_buffer(r, WGPUBufferUsage_Uniform, sizeof(FrameGpu), "uniforms");
     r->vertex_buf = br_make_buffer(r, WGPUBufferUsage_Storage, 4u, "vertices");
     r->index_buf = br_make_buffer(r, WGPUBufferUsage_Index, 4u, "indices");
@@ -991,21 +1059,25 @@ void blood_render_close(uint64_t handle) {
     }
     br_release_bind_groups(r);
     if (r->forward_pipe) wgpuRenderPipelineRelease(r->forward_pipe);
+    if (r->shadow_pipe) wgpuRenderPipelineRelease(r->shadow_pipe);
     if (r->vis_pipe) wgpuRenderPipelineRelease(r->vis_pipe);
     if (r->resolve_pipe) wgpuRenderPipelineRelease(r->resolve_pipe);
     if (r->cull_pipe) wgpuComputePipelineRelease(r->cull_pipe);
     if (r->forward_pl) wgpuPipelineLayoutRelease(r->forward_pl);
     if (r->vis_pl) wgpuPipelineLayoutRelease(r->vis_pl);
     if (r->resolve_pl) wgpuPipelineLayoutRelease(r->resolve_pl);
+    if (r->shadow_pl) wgpuPipelineLayoutRelease(r->shadow_pl);
     if (r->compute_pl) wgpuPipelineLayoutRelease(r->compute_pl);
     if (r->sh_main) wgpuShaderModuleRelease(r->sh_main);
     if (r->sh_cull) wgpuShaderModuleRelease(r->sh_cull);
     if (r->render_bgl) wgpuBindGroupLayoutRelease(r->render_bgl);
+    if (r->shadow_bgl) wgpuBindGroupLayoutRelease(r->shadow_bgl);
     if (r->compute_bgl) wgpuBindGroupLayoutRelease(r->compute_bgl);
     if (r->vis_bgl) wgpuBindGroupLayoutRelease(r->vis_bgl);
     if (r->sampler) wgpuSamplerRelease(r->sampler);
     br_destroy_targets(r);
     for (int k = 0; k < 3; k++) br_release_texture(&r->tex[k], &r->tex_view[k]);
+    br_release_texture(&r->shadow_tex, &r->shadow_view);
     br_release_buffer(&r->vertex_buf);
     br_release_buffer(&r->index_buf);
     br_release_buffer(&r->instance_buf);
@@ -1031,6 +1103,7 @@ void blood_render_close(uint64_t handle) {
     free(r->mesh_group_first);
     free(r->mesh_group_count);
     free(r->inst_mesh);
+    free(r->inst_sorted_of_original);
     free(r->instances_cpu);
     free(r);
 }
@@ -1241,10 +1314,11 @@ int32_t blood_render_upload_instances(
 
     GpuInstance *sorted = (GpuInstance *)calloc(inst_len > 0u ? inst_len : 1u, sizeof(GpuInstance));
     uint32_t *sorted_mesh = (uint32_t *)calloc(inst_len > 0u ? inst_len : 1u, sizeof(uint32_t));
+    uint32_t *sorted_of = (uint32_t *)calloc(inst_len > 0u ? inst_len : 1u, sizeof(uint32_t));
     uint32_t *counts = (uint32_t *)calloc(r->n_meshes > 0u ? r->n_meshes : 1u, sizeof(uint32_t));
     uint32_t *next = (uint32_t *)calloc(r->n_meshes > 0u ? r->n_meshes : 1u, sizeof(uint32_t));
-    if (!sorted || !sorted_mesh || !counts || !next) {
-        free(sorted); free(sorted_mesh); free(counts); free(next);
+    if (!sorted || !sorted_mesh || !sorted_of || !counts || !next) {
+        free(sorted); free(sorted_mesh); free(sorted_of); free(counts); free(next);
         return -1;
     }
 
@@ -1297,6 +1371,7 @@ int32_t blood_render_upload_instances(
         g->mesh_mat[2] = inst_skin[i * 2u];
         g->mesh_mat[3] = inst_skin[i * 2u + 1u];
         sorted_mesh[dst] = m;
+        sorted_of[dst] = (uint32_t)i;
     }
 
     bool ok = br_upload_buffer(r, &r->instance_buf, WGPUBufferUsage_Storage, sorted, (uint64_t)inst_len * sizeof(GpuInstance), "instances");
@@ -1314,8 +1389,10 @@ int32_t blood_render_upload_instances(
     if (ok) {
         free(r->inst_mesh);
         free(r->instances_cpu);
+        free(r->inst_sorted_of_original);
         r->inst_mesh = sorted_mesh;
         r->instances_cpu = sorted;
+        r->inst_sorted_of_original = sorted_of;
         r->n_instances = (uint32_t)inst_len;
         r->bindings_dirty = true;
         r->last_visible = 0u;
@@ -1323,10 +1400,30 @@ int32_t blood_render_upload_instances(
     } else {
         free(sorted);
         free(sorted_mesh);
+        free(sorted_of);
     }
     free(counts);
     free(next);
     return ok ? 0 : -1;
+}
+
+/// Updates the world-space culling sphere of one scene instance (original upload order).
+/// Used for skinned instances whose bounds follow the animated joints.
+int32_t blood_render_update_instance_sphere(
+    uint64_t handle,
+    uint32_t index,
+    float cx, float cy, float cz, float radius
+) {
+    BRenderer *r = br_from_handle(handle);
+    if (!r || index >= r->n_instances || !r->inst_sorted_of_original || !r->instances_cpu || !r->instance_buf) return -1;
+    uint32_t si = r->inst_sorted_of_original[index];
+    if (si >= r->n_instances) return -1;
+    GpuInstance *g = &r->instances_cpu[si];
+    g->sphere[0] = cx; g->sphere[1] = cy; g->sphere[2] = cz; g->sphere[3] = radius;
+    uint64_t offset = (uint64_t)si * sizeof(GpuInstance) + offsetof(GpuInstance, sphere);
+    float sp[4] = { cx, cy, cz, radius };
+    wgpuQueueWriteBuffer(r->queue, r->instance_buf, offset, sp, sizeof(sp));
+    return 0;
 }
 
 int32_t blood_render_upload_skin_vertices(
@@ -1367,6 +1464,23 @@ int32_t blood_render_upload_joint_matrices(
     }
     wgpuQueueWriteBuffer(r->queue, r->joint_buf, 0u, mats, (size_t)bytes);
     r->n_joints = (uint32_t)(mats_len / 16u);
+    return 0;
+}
+
+/// Enables the directional shadow pass with `shadow_vp` (16 column-major floats).
+/// `bias` is the depth bias, `strength` blends the shadow (0..1).
+int32_t blood_render_set_shadow_matrix(
+    uint64_t handle,
+    const float *shadow_vp, size_t vp_len,
+    float bias, float strength
+) {
+    BRenderer *r = br_from_handle(handle);
+    if (!r || !shadow_vp || vp_len != 16u) return -1;
+    for (int i = 0; i < 16; i++) r->shadow_vp[i] = shadow_vp[i];
+    r->shadow_params[0] = bias > 0.0f ? bias : 0.002f;
+    r->shadow_params[1] = 0.05f;
+    r->shadow_params[2] = strength < 0.0f ? 0.0f : (strength > 1.0f ? 1.0f : strength);
+    r->shadow_params[3] = 1.0f;
     return 0;
 }
 
@@ -1454,6 +1568,8 @@ int32_t blood_render_render(uint64_t handle, uint32_t mode) {
     f.counts[1] = r->n_meshes;
     f.counts[2] = mode;
     f.counts[3] = 0u;
+    memcpy(f.shadow_vp, r->shadow_vp, 16u * sizeof(float));
+    memcpy(f.shadow_params, r->shadow_params, 4u * sizeof(float));
     wgpuQueueWriteBuffer(r->queue, r->uniform_buf, 0u, &f, sizeof(f));
 
     WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
@@ -1472,6 +1588,33 @@ int32_t blood_render_render(uint64_t handle, uint32_t mode) {
 
     WGPUColor bg = { 0.02, 0.025, 0.035, 1.0 };
     bool use_visibility = mode == 1u;
+
+    // Optional directional shadow depth pass (all instances, direct per-mesh draws).
+    if (r->shadow_params[3] > 0.0f && r->shadow_pipe && r->shadow_bg && r->shadow_view && r->n_instances > 0u) {
+        WGPURenderPassDepthStencilAttachment sd = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+        sd.view = r->shadow_view;
+        sd.depthLoadOp = WGPULoadOp_Clear;
+        sd.depthStoreOp = WGPUStoreOp_Store;
+        sd.depthClearValue = 1.0f;
+        WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+        rpd.label = br_sv("shadow_pass");
+        rpd.colorAttachmentCount = 0u;
+        rpd.depthStencilAttachment = &sd;
+        WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+        if (rp) {
+            wgpuRenderPassEncoderSetPipeline(rp, r->shadow_pipe);
+            wgpuRenderPassEncoderSetBindGroup(rp, 0u, r->shadow_bg, 0u, NULL);
+            wgpuRenderPassEncoderSetIndexBuffer(rp, r->index_buf, WGPUIndexFormat_Uint32, 0u, WGPU_WHOLE_SIZE);
+            for (uint32_t m = 0; m < r->n_meshes; m++) {
+                uint32_t cnt = r->mesh_group_count ? r->mesh_group_count[m] : 0u;
+                if (cnt == 0u || !r->mesh_meta) continue;
+                wgpuRenderPassEncoderDrawIndexed(rp, r->mesh_meta[m].index_count, cnt,
+                                                 r->mesh_meta[m].first_index, 0, r->mesh_group_first[m]);
+            }
+            wgpuRenderPassEncoderEnd(rp);
+            wgpuRenderPassEncoderRelease(rp);
+        }
+    }
 
     if (use_visibility && r->n_instances > 0u) {
         // Pass 0: compute frustum culling -> indirect draw commands.

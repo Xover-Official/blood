@@ -6,14 +6,15 @@ before writing code. Then use `blood map` and `blood show --sig` for more detail
 
 ## 1. What this repository is
 
-A Blood workspace with five packages:
+A Blood workspace with six packages:
 
 | Package | Kind | Purpose |
 |---|---|---|
 | `blood_math` | pure Blood | `Vec2/3/4`, `Quat`, `Mat4`, `Aabb`, `Plane`, `Frustum` |
 | `blood_ecs` | pure Blood | Archetype ECS: `World`, `Entity`, `Transform`, `Velocity`, `Bounds` |
 | `blood_gltf` | pure Blood | glTF 2.0 binary `.glb` loader (meshes, PBR, textures, skins, animations) |
-| `blood_render` | Blood + C | wgpu-native v29 (Vulkan) renderer: forward PBR, compute culling, visibility buffer |
+| `blood_physics` | pure Blood | Raycasts, overlaps, swept-AABB sliding collision, ECS fixed-timestep stepping |
+| `blood_render` | Blood + C | wgpu-native v29 (Vulkan) renderer: forward PBR, shadows, compute culling, visibility buffer |
 | `blood_render_demo` | app | Windowed viewer + headless PNG/turntable export |
 
 Blood 0.0.27 is the pinned compiler. Run all commands from the repository root.
@@ -254,7 +255,51 @@ rig_animation_duration(rig, anim) -> f32
 `jointWorld * inverseBind` and already include the joint's world placement.
 LINEAR and STEP are exact; CUBICSPLINE uses the key values without tangents.
 
-### 4.4 `blood_render`
+### 4.4 `blood_physics`
+
+Pure-Blood collision queries and character/ECS motion. Boxes are
+`blood_math.Aabb`.
+
+```blood
+Ray.new(origin: Vec3, dir: Vec3) -> Ray      // dir need not be normalized
+Ray { origin: Vec3, dir: Vec3 }
+RayHit { t: f32, point: Vec3, normal: Vec3 }
+Sweep { hit: bool, time: f32, normal: Vec3 }  // time = fraction of displacement in [0, 1]
+MoveResult { position: Vec3, velocity: Vec3, grounded: bool, hits: u32 }
+PhysicsConfig { gravity: Vec3 = (0, -9.81, 0), fixed_dt: f32 = 1/60, max_substeps: u64 = 240,
+                skin: f32 = 0.001, ground_probe: f32 = 0.02, max_slide_iterations: u32 = 4 }
+StepStats { substeps: u64, bodies: u64, grounded: u64, hits: u64 }
+StaticWorld { boxes: Vec<Aabb> }
+StaticWorld.new() -> StaticWorld
+StaticWorld.add_box(w, aabb: Aabb) -> u64
+StaticWorld.box_count(w) -> u64
+
+raycast_aabb(ray: Ray, box: Aabb) -> Option<RayHit>
+raycast_sphere(ray: Ray, center: Vec3, radius: f32) -> Option<RayHit>
+raycast_capsule(ray: Ray, a: Vec3, b: Vec3, radius: f32) -> Option<RayHit>
+sphere_overlap(ca: Vec3, ra: f32, cb: Vec3, rb: f32) -> bool
+sphere_aabb_overlap(center: Vec3, radius: f32, box: Aabb) -> bool
+sphere_capsule_overlap(center: Vec3, radius: f32, a: Vec3, b: Vec3, cap_radius: f32) -> bool
+closest_point_on_segment(p: Vec3, a: Vec3, b: Vec3) -> Vec3
+closest_points_segments(a0, a1, b0, b1) -> (Vec3, Vec3)
+capsule_overlap(a0: Vec3, a1: Vec3, ra: f32, b0: Vec3, b1: Vec3, rb: f32) -> bool
+sweep_aabb_delta(mover: Aabb, delta: Vec3, obstacle: Aabb) -> Sweep
+sweep_aabb(mover: Aabb, velocity: Vec3, obstacle: Aabb, dt: f32) -> Sweep
+is_grounded(position: Vec3, half_extents: Vec3, statics: StaticWorld, probe: f32) -> bool
+move_and_slide(position: Vec3, half_extents: Vec3, velocity: Vec3,
+               statics: StaticWorld, dt: f32, cfg: PhysicsConfig) -> MoveResult
+step_ecs_fixed(mut world: World, statics: StaticWorld, h: f32, cfg: PhysicsConfig) -> StepStats
+step_ecs(mut world: World, statics: StaticWorld, dt: f32, cfg: PhysicsConfig) -> StepStats
+```
+
+`move_and_slide` sweeps an AABB, slides along hit normals up to
+`max_slide_iterations`, and reports ground contact. `step_ecs` splits `dt` into
+`fixed_dt` substeps and applies gravity + `move_and_slide` to every entity with
+`Transform` + `Velocity` + `Bounds`, writing back position/velocity and updating
+`Bounds`. `step_ecs_fixed` runs one explicit substep. Sweeps are continuous, so
+fast movers do not tunnel through thin boxes.
+
+### 4.5 `blood_render`
 
 ```blood
 extern service RenderSys { … }   // C ABI in render.c; provided in main()
@@ -270,6 +315,7 @@ Renderer.poll(r, wait_ms: i32) -> i32      // event bitmask; returns after wait 
 Renderer.width(r) -> u32    Renderer.height(r) -> u32
 Renderer.set_camera(r, view_proj: Mat4, eye: Vec3, light_dir: Vec3,
                     light_color: Vec3, intensity: f32, ambient: Vec3)
+Renderer.set_shadow(r, light_vp: Mat4, bias: f32, strength: f32) -> bool
 Renderer.render(r, mode: RenderMode) -> bool
 Renderer.read_pixels(r) -> Vec<u8>         // headless only; RGBA8, w*h*4
 Renderer.debug_visible(r) -> (u32, u32)    // (visible instances, triangles); stalls GPU
@@ -288,7 +334,7 @@ Scene.update_animation(s, r, rig: u64, anim: u64, time: f32) -> bool
 Scene.animation_duration(s, rig: u64, anim: u64) -> f32
 ModelRef { first_mesh, mesh_count, first_instance, instance_count }
 SceneInstance { mesh, model, tint, sphere: Option<[f32;4]>, skin_base: u64, skin_count: u64 }
-SkinInstance { rig, skin, base, count }   // internal record per animated skin
+SkinInstance { rig, skin, base, count, instance }   // internal record per animated skin
 
 // Required provide set for any program that renders:
 provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, blood_render.RenderSys } { … }
@@ -303,6 +349,11 @@ Renderer behavior:
   `render`.
 - Call `set_camera` before `render`. `view_proj = proj * view`, column-major
   with clip depth 0..1. `light_dir` points from the scene toward the light.
+- Shadows are off by default. `set_shadow(light_vp, bias, strength)` enables one
+  1024x1024 single-cascade directional shadow map. `light_vp` is an orthographic
+  light view-projection (column-major, clip depth 0..1), for example
+  `Mat4.mul(Mat4.orthographic_rh_zo(-6, 6, -6, 6, 0.1, 40), Mat4.look_at_rh(light_pos, center, Vec3.Y))`.
+  Both render modes use 3x3 PCF against that map.
 - In windowed mode call `poll` each frame. `EVENT_QUIT` means close.
   `EVENT_TOGGLE_MODE` is set when the user presses `V`; toggle your own
   `RenderMode` and call `set_camera` + `render` again. The C layer does not
@@ -313,8 +364,10 @@ Renderer behavior:
   `std.sys.Fs.write(path, png)?` to save a headless frame.
 - Standard instances are a snapshot after `upload`. Skinned instances are the
   exception: `Scene.add_model` stores the rig and rest-pose joint matrices, and
-  `Scene.update_animation(r, rig, anim, time)` resamples the clip and uploads
-  new joint matrices each frame.
+  `Scene.update_animation(r, rig, anim, time)` resamples the clip, uploads
+  new joint matrices, and recomputes each skinned instance's culling sphere from
+  the joint matrices and the rest mesh bounds so animated characters are not
+  culled early.
 - `Scene.add_model_geometry` does not store a rig; use `Scene.add_model` for
   animated skinned models or call `GlbModel.skin_matrices` yourself and
   `Renderer.set_joint_matrices` with a scene whose instance skin base/count you
@@ -468,13 +521,14 @@ blood run blood_render_demo        # requires DISPLAY
 Demo flags: `--headless`, `--out <png>`, `--forward` (Phase A),
 `--glb <path>`, `--angle <deg>` (orbit the camera around the grid).
 
-Packages from git tag `v0.2.0` (siblings resolve automatically):
+Packages from git tag `v0.3.0` (siblings resolve automatically):
 
 ```sh
-blood pkg add github:Xover-Official/blood@v0.2.0 --path blood_math
-blood pkg add github:Xover-Official/blood@v0.2.0 --path blood_ecs
-blood pkg add github:Xover-Official/blood@v0.2.0 --path blood_gltf
-blood pkg add github:Xover-Official/blood@v0.2.0 --path blood_render --allow-ffi
+blood pkg add github:Xover-Official/blood@v0.3.0 --path blood_math
+blood pkg add github:Xover-Official/blood@v0.3.0 --path blood_ecs
+blood pkg add github:Xover-Official/blood@v0.3.0 --path blood_gltf
+blood pkg add github:Xover-Official/blood@v0.3.0 --path blood_physics
+blood pkg add github:Xover-Official/blood@v0.3.0 --path blood_render --allow-ffi
 ```
 
 `blood_render_demo` needs `caps: [.Fs, .Env, .Stdio]` and `allow_ffi: true` on
@@ -491,6 +545,8 @@ its `blood_render` dep (see `blood_render_demo/package.blood`). The
   `blood_ecs/ecs_tests.blood`.
 - New glTF feature: `blood_gltf/glb.blood`; tests in
   `blood_gltf/gltf_tests.blood`.
+- New physics feature: `blood_physics/physics.blood`; tests in
+  `blood_physics/physics_tests.blood`.
 - New GPU feature: C side in `blood_render/render.c`, WGSL in
   `blood_render/shaders.wgsl.inc` / `cull.wgsl.inc`, Blood bindings in
   `blood_render/render.blood`, scene packing in `blood_render/scene.blood`;
@@ -502,13 +558,19 @@ its `blood_render` dep (see `blood_render_demo/package.blood`). The
 ## 8. Current limits (do not assume these work)
 
 - Skinning: up to 4 joint influences per vertex, LINEAR / STEP keys (CUBICSPLINE
-  uses key values only), skinned instance culling uses the rest mesh sphere.
-- No shadow maps, no IBL, no mipmaps, no MSAA.
+  uses key values only). `Scene.update_animation` rebuilds conservative culling
+  spheres from joint matrices; if you call `Renderer.set_joint_matrices` directly
+  the bounds stay at the rest mesh sphere.
+- Shadows: one 1024x1024 orthographic cascade, fixed depth/normal bias, 3x3 PCF,
+  disabled until `Renderer.set_shadow` is called. No cascades or IBL.
+- No mipmaps, no MSAA.
 - One directional light. Forward and visibility paths share one shader module.
 - `IndirectFirstInstance` device feature is required for Phase B; the C layer
   requests it at device creation.
 - Windowed mode is X11/XCB only. CI runs headless only.
 - Scene instances are a static snapshot after `Scene.upload`.
-- No `blood_physics` or `blood_audio` package yet.
+- `blood_physics` has no rigid-body dynamics, joints or friction model; it covers
+  raycasts, overlaps, swept-AABB sliding motion, ground checks and ECS stepping.
+- No `blood_audio` package yet.
 - Fixed 3 texture arrays (base color sRGB, normal, metallic-roughness) with one
   shared size per array; textures are resampled during upload.

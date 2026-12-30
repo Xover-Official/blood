@@ -41,8 +41,12 @@ priv fn setup_cube_scene() -> blood_render.Scene needs { std.sys.Fs } fails { st
 }
 
 priv fn camera(eye: blood_math.Vec3, aspect: f32) -> blood_math.Mat4 {
-    let view = blood_math.Mat4.look_at_rh(eye, blood_math.Vec3.new(0.0, 0.0, 0.0), blood_math.Vec3.new(0.0, 1.0, 0.0))
-    let proj = blood_math.Mat4.perspective_rh_zo(0.7853982, aspect, 0.1, 100.0)
+    camera_at(eye, blood_math.Vec3.new(0.0, 0.0, 0.0), 0.7853982, aspect)
+}
+
+priv fn camera_at(eye: blood_math.Vec3, target: blood_math.Vec3, fov_y: f32, aspect: f32) -> blood_math.Mat4 {
+    let view = blood_math.Mat4.look_at_rh(eye, target, blood_math.Vec3.new(0.0, 1.0, 0.0))
+    let proj = blood_math.Mat4.perspective_rh_zo(fov_y, aspect, 0.1, 100.0)
     blood_math.Mat4.mul(proj, view)
 }
 
@@ -254,9 +258,9 @@ test "skinned glb parses JOINTS_0 and WEIGHTS_0 and samples the joint" {
         let rest = model.skin_matrices(0u64, .None, 0.0)
         assert rest.len() == 16u64 && rest[13] == 0.0f32
         let posed = model.skin_matrices(0u64, .Some(0u64), 1.0)
-        assert posed[13] == 1.0f32
+        assert posed[13] == 3.0f32
         let half = model.skin_matrices(0u64, .Some(0u64), 0.5)
-        assert half[13] == 0.5f32
+        assert half[13] == 1.5f32
     }
 }
 
@@ -273,8 +277,9 @@ test "phase B gpu skinning moves the cube up as the joint animates" {
         assert r.handle != 0u64
         defer r.close()
         assert scene.upload(r)
-        let eye = blood_math.Vec3.new(2.2, 1.0, 3.4)
-        r.set_camera(camera(eye, 1.0), eye, blood_math.Vec3.new(0.4, 0.8, 0.5),
+        let eye = blood_math.Vec3.new(2.8, 1.5, 4.6)
+        let target = blood_math.Vec3.new(0.0, 1.5, 0.0)
+        r.set_camera(camera_at(eye, target, 0.7853982, 1.0), eye, blood_math.Vec3.new(0.4, 0.8, 0.5),
                      blood_math.Vec3.new(1.0, 1.0, 1.0), 2.5, blood_math.Vec3.new(0.15, 0.17, 0.2))
 
         // t = 0: cube at the origin.
@@ -299,5 +304,90 @@ test "phase B gpu skinning moves the cube up as the joint animates" {
         assert r.render(.Forward)
         let fwd = r.read_pixels()
         assert mean_abs_diff(px1, fwd) <= 4u64
+    }
+}
+
+test "skinned bounds follow animated joints so culling keeps the moved character" {
+    provide { std.sys.SystemFs, blood_render.RenderSys } {
+        let bytes = load_skinned_bytes()?
+        let model = blood_gltf.load_glb(bytes.view_of())?
+        let scene = blood_render.Scene.new()
+        let _ = scene.add_model(move model)
+
+        let r = blood_render.Renderer.open_headless(128u32, 128u32) ?? blood_render.Renderer {}
+        assert r.handle != 0u64
+        defer r.close()
+        assert scene.upload(r)
+        // Narrow view aimed at y = 3. The rest cube at the origin is outside it.
+        let eye = blood_math.Vec3.new(2.8, 3.0, 4.6)
+        let target = blood_math.Vec3.new(0.0, 3.0, 0.0)
+        r.set_camera(camera_at(eye, target, 0.5, 1.0), eye, blood_math.Vec3.new(0.4, 0.8, 0.5),
+                     blood_math.Vec3.new(1.0, 1.0, 1.0), 2.5, blood_math.Vec3.new(0.15, 0.17, 0.2))
+
+        assert scene.update_animation(r, 0u64, 0u64, 0.0)
+        assert r.render(.Visibility)
+        let (v0, t0) = r.debug_visible()
+        assert v0 == 0u32 && t0 == 0u32
+
+        // t = 1 moves the joint to y = 3; the bounds must follow or culling drops it.
+        assert scene.update_animation(r, 0u64, 0u64, 1.0)
+        assert r.render(.Visibility)
+        let (v1, t1) = r.debug_visible()
+        assert v1 == 1u32 && t1 == 12u32
+        let px = r.read_pixels()
+        assert count_warm_pixels(px) > 100u64
+    }
+}
+
+priv fn sum_rgb(px: Vec<u8>) -> u64 {
+    let sum = 0u64
+    let i: u64 = 0
+    while i + 4u64 <= px.len() {
+        sum += px[i].to_u64() + px[i + 1u64].to_u64() + px[i + 2u64].to_u64()
+        i += 4u64
+    }
+    sum
+}
+
+test "directional shadow map darkens the ground under a caster" {
+    provide { std.sys.SystemFs, blood_render.RenderSys } {
+        let bytes = load_cube_bytes()?
+        let model = blood_gltf.load_glb(bytes.view_of())?
+        let scene = blood_render.Scene.new()
+        let _ = scene.add_model_geometry(move model)
+        let white: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+        // Ground slab and a cube resting on it.
+        scene.add_instance(0u64, blood_math.Mat4.from_scale_rotation_translation(
+            blood_math.Vec3.new(8.0, 0.2, 8.0), blood_math.Quat.IDENTITY, blood_math.Vec3.new(0.0, -0.6, 0.0)), white)
+        scene.add_instance(0u64, blood_math.Mat4.from_translation(blood_math.Vec3.new(0.0, 0.0, 0.0)), white)
+
+        let r = blood_render.Renderer.open_headless(160u32, 120u32) ?? blood_render.Renderer {}
+        assert r.handle != 0u64
+        defer r.close()
+        assert scene.upload(r)
+        let eye = blood_math.Vec3.new(4.2, 4.5, 6.0)
+        let light_dir = blood_math.Vec3.new(0.4, 0.8, 0.5)
+        r.set_camera(camera(eye, 160.0 / 120.0), eye, light_dir,
+                     blood_math.Vec3.new(1.0, 1.0, 1.0), 2.5, blood_math.Vec3.new(0.15, 0.17, 0.2))
+
+        assert r.render(.Visibility)
+        let (v_off, t_off) = r.debug_visible()
+        assert v_off == 2u32 && t_off == 24u32
+        let px_off = r.read_pixels()
+        let sum_off = sum_rgb(px_off.clone())
+
+        // Orthographic light camera looking from the light toward the scene center.
+        let ldir = blood_math.Vec3.normalize_or_zero(light_dir)
+        let lpos = blood_math.Vec3.ZERO.add(ldir.scale(12.0))
+        let lview = blood_math.Mat4.look_at_rh(lpos, blood_math.Vec3.ZERO, blood_math.Vec3.Y)
+        let lproj = blood_math.Mat4.orthographic_rh_zo(-6.0, 6.0, -6.0, 6.0, 0.1, 40.0)
+        let lvp = blood_math.Mat4.mul(lproj, lview)
+        assert r.set_shadow(lvp, 0.002, 0.8)
+
+        assert r.render(.Visibility)
+        let px_on = r.read_pixels()
+        let sum_on = sum_rgb(px_on.clone())
+        assert mean_abs_diff(px_off, px_on) > 0u64
+        assert sum_on < sum_off
     }
 }

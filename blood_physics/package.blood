@@ -1,0 +1,7 @@
+/// `blood_physics`: deterministic pure-Blood collision queries and ECS character motion.
+Package {
+    name: "blood_physics"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "blood_math" }, Dep { name: "blood_ecs" }]
+}

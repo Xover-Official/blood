@@ -13,6 +13,8 @@ struct Frame {
     screen: vec4<f32>,
     frustum: array<vec4<f32>, 6>,
     counts: vec4<u32>,      // x = instance count
+    shadow_vp: mat4x4<f32>,
+    shadow_params: vec4<f32>,
 };
 
 struct GpuInstance {

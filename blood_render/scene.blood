@@ -36,6 +36,7 @@ pub struct SkinInstance {
     pub skin: u64 = 0u64,
     pub base: u64 = 0u64,
     pub count: u64 = 0u64,
+    pub instance: u64 = 0u64,
 }
 
 /// Mesh and instance ranges added by one `Scene.add_model` call.
@@ -132,15 +133,19 @@ priv fn add_model_impl(mut s: Scene, move m: blood_gltf.GlbModel, with_defaults:
                     k += 1u64
                 }
                 let count = mats.len() / 16u64
+                let mesh_index = inst.mesh + first_mesh
+                let local_sphere = if mesh_index < s.meshes.len() { s.meshes[mesh_index].sphere } else { [0.0f32, 0.0, 0.0, 0.0] }
+                let sphere = skin_sphere(local_sphere, s.joints.view_of(), base, count)
+                let inst_index = s.instances.len()
                 s.instances.push(SceneInstance {
-                    mesh: inst.mesh + first_mesh,
+                    mesh: mesh_index,
                     model: blood_math.Mat4.IDENTITY,
                     tint: inst.tint,
-                    sphere: .None,
+                    sphere: .Some(sphere),
                     skin_base: base,
                     skin_count: count,
                 })
-                s.skin_instances.push(SkinInstance { rig: rig_index, skin: skin_idx, base, count })
+                s.skin_instances.push(SkinInstance { rig: rig_index, skin: skin_idx, base, count, instance: inst_index })
             } else {
                 s.instances.push(SceneInstance {
                     mesh: inst.mesh + first_mesh,
@@ -204,6 +209,58 @@ pub fn Scene.add_ecs(mut s: Scene, mut w: blood_ecs.World, mesh: u64, tint: [f32
         })
     })
     s.instances.len() - before
+}
+
+fn mat4_from_flat(m: [f32], base: u64) -> blood_math.Mat4 {
+    if base + 16u64 > m.len() { return blood_math.Mat4.IDENTITY }
+    blood_math.Mat4.from_cols(
+        blood_math.Vec4.new(m[base], m[base + 1u64], m[base + 2u64], m[base + 3u64]),
+        blood_math.Vec4.new(m[base + 4u64], m[base + 5u64], m[base + 6u64], m[base + 7u64]),
+        blood_math.Vec4.new(m[base + 8u64], m[base + 9u64], m[base + 10u64], m[base + 11u64]),
+        blood_math.Vec4.new(m[base + 12u64], m[base + 13u64], m[base + 14u64], m[base + 15u64]),
+    )
+}
+
+/// World-space bounding sphere of a skinned mesh: union of the joint matrices applied
+/// to the eight corners of the mesh's rest sphere AABB.
+fn skin_sphere(local_sphere: [f32; 4], joints: [f32], base: u64, count: u64) -> [f32; 4] {
+    if count == 0u64 || joints.len() < base + count * 16u64 {
+        return local_sphere
+    }
+    let c = local_sphere[0]
+    let cy = local_sphere[1]
+    let cz = local_sphere[2]
+    let r = local_sphere[3]
+    let min_x = 1.0e30f32
+    let min_y = 1.0e30f32
+    let min_z = 1.0e30f32
+    let max_x = -1.0e30f32
+    let max_y = -1.0e30f32
+    let max_z = -1.0e30f32
+    let j: u64 = 0u64
+    while j < count {
+        let m = mat4_from_flat(joints, base + j * 16u64)
+        let k: u64 = 0u64
+        while k < 8u64 {
+            let px = if (k & 1u64) != 0u64 { c + r } else { c - r }
+            let py = if (k & 2u64) != 0u64 { cy + r } else { cy - r }
+            let pz = if (k & 4u64) != 0u64 { cz + r } else { cz - r }
+            let p = blood_math.Mat4.transform_point3(m, blood_math.Vec3.new(px, py, pz))
+            if p.x < min_x { min_x = p.x }
+            if p.y < min_y { min_y = p.y }
+            if p.z < min_z { min_z = p.z }
+            if p.x > max_x { max_x = p.x }
+            if p.y > max_y { max_y = p.y }
+            if p.z > max_z { max_z = p.z }
+            k += 1u64
+        }
+        j += 1u64
+    }
+    let dx = (max_x - min_x) * 0.5
+    let dy = (max_y - min_y) * 0.5
+    let dz = (max_z - min_z) * 0.5
+    let rad = (dx * dx + dy * dy + dz * dz).sqrt()
+    [(min_x + max_x) * 0.5, (min_y + max_y) * 0.5, (min_z + max_z) * 0.5, rad]
 }
 
 fn mat4_cols(m: blood_math.Mat4, mut out: Vec<f32>) {
@@ -414,6 +471,10 @@ pub fn Scene.update_animation(mut s: Scene, r: Renderer, rig_index: u64, anim_in
                 s.joints[si.base + k] = mats[k]
                 k += 1u64
             }
+            let mesh_index = s.instances[si.instance].mesh
+            let local_sphere = if mesh_index < s.meshes.len() { s.meshes[mesh_index].sphere } else { [0.0f32, 0.0, 0.0, 0.0] }
+            let sp = skin_sphere(local_sphere, s.joints.view_of(), si.base, si.count)
+            let _ = RenderSys.update_instance_sphere(r.handle, si.instance.to_u32(), sp[0], sp[1], sp[2], sp[3])
         }
     }
     RenderSys.upload_joint_matrices(r.handle, s.joints.view_of()) == 0i32

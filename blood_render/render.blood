@@ -32,6 +32,8 @@ extern service RenderSys {
     fn upload_instances(handle: u64, instances: [f32], mesh: [u32], skin: [u32]) -> i32 = "blood_render_upload_instances";
     fn upload_skin_vertices(handle: u64, joints: [u32], weights: [f32], vertex_count: u32) -> i32 = "blood_render_upload_skin_vertices";
     fn upload_joint_matrices(handle: u64, matrices: [f32]) -> i32 = "blood_render_upload_joint_matrices";
+    fn update_instance_sphere(handle: u64, index: u32, cx: f32, cy: f32, cz: f32, radius: f32) -> i32 = "blood_render_update_instance_sphere";
+    fn set_shadow(handle: u64, light_vp: [f32], bias: f32, strength: f32) -> i32 = "blood_render_set_shadow_matrix";
     fn set_camera(
         handle: u64,
         view_proj: [f32],
@@ -161,6 +163,15 @@ pub fn Renderer.read_pixels(r: Renderer) -> Vec<u8> needs { RenderSys } {
 /// Instances reference their matrices by `skin_base` / `skin_count` from `Scene`.
 pub fn Renderer.set_joint_matrices(r: Renderer, matrices: [f32]) -> bool needs { RenderSys } {
     RenderSys.upload_joint_matrices(r.handle, matrices) == 0i32
+}
+
+/// Enables the single-cascade directional shadow map. `light_vp` is the light's
+/// orthographic view-projection (column-major, clip depth 0..1). `bias` is the depth
+/// bias (for example 0.002) and `strength` blends the shadow (0..1). Call before `render`.
+pub fn Renderer.set_shadow(r: Renderer, light_vp: blood_math.Mat4, bias: f32, strength: f32) -> bool needs { RenderSys } {
+    let vp: Vec<f32> = Vec.with_capacity<f32>(16u64)
+    mat4_to_f32(light_vp, mut vp)
+    RenderSys.set_shadow(r.handle, vp.view_of(), bias, strength) == 0i32
 }
 
 /// Debug/test helper: reads back the indirect command buffer of the last Phase B frame.

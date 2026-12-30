@@ -1,1 +1,1 @@
-Workspace { members: ["blood_math", "blood_ecs", "blood_gltf", "blood_render", "blood_render_demo"] }
+Workspace { members: ["blood_math", "blood_ecs", "blood_gltf", "blood_physics", "blood_render", "blood_render_demo"] }

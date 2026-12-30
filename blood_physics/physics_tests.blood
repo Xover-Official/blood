@@ -1,0 +1,147 @@
+/// `blood_physics` tests: ray casts, overlaps, swept AABB, sliding and ECS stepping.
+namespace blood_physics.tests
+
+priv fn close(a: f32, b: f32, eps: f32) -> bool {
+    (a - b).abs() <= eps
+}
+
+test "ray casts hit AABB, sphere and capsule with correct normals" {
+    let box = blood_math.Aabb.from_center_half_extents(blood_math.Vec3.ZERO, blood_math.Vec3.splat(1.0))
+    let r = blood_physics.Ray.new(blood_math.Vec3.new(0.0, 0.0, 5.0), blood_math.Vec3.new(0.0, 0.0, -1.0))
+    match blood_physics.raycast_aabb(r, box) {
+        .Some(h) => {
+            assert close(h.t, 4.0, 0.001)
+            assert close(h.point.z, 1.0, 0.001)
+            assert close(h.normal.z, 1.0, 0.001)
+        }
+        .None => { assert false }
+    }
+    let miss = blood_physics.Ray.new(blood_math.Vec3.new(0.0, 5.0, 0.0), blood_math.Vec3.new(0.0, 1.0, 0.0))
+    assert blood_physics.raycast_aabb(miss, box) is .None
+
+    match blood_physics.raycast_sphere(r, blood_math.Vec3.ZERO, 1.0) {
+        .Some(h) => {
+            assert close(h.t, 4.0, 0.001)
+            assert close(h.normal.z, 1.0, 0.001)
+        }
+        .None => { assert false }
+    }
+    let inside = blood_physics.Ray.new(blood_math.Vec3.ZERO, blood_math.Vec3.new(0.0, 0.0, -1.0))
+    match blood_physics.raycast_sphere(inside, blood_math.Vec3.ZERO, 1.0) {
+        .Some(h) => {
+            assert close(h.t, 1.0, 0.0001)
+            assert close(h.normal.z, -1.0, 0.001)
+        }
+        .None => { assert false }
+    }
+
+    // Capsule along Y from -1 to 1 with radius 0.5.
+    match blood_physics.raycast_capsule(r, blood_math.Vec3.new(0.0, -1.0, 0.0), blood_math.Vec3.new(0.0, 1.0, 0.0), 0.5) {
+        .Some(h) => {
+            assert close(h.t, 4.5, 0.001)
+            assert close(h.normal.z, 1.0, 0.001)
+        }
+        .None => { assert false }
+    }
+    let top = blood_physics.Ray.new(blood_math.Vec3.new(0.0, 4.0, 0.0), blood_math.Vec3.new(0.0, -1.0, 0.0))
+    match blood_physics.raycast_capsule(top, blood_math.Vec3.new(0.0, -1.0, 0.0), blood_math.Vec3.new(0.0, 1.0, 0.0), 0.5) {
+        .Some(h) => {
+            assert close(h.t, 2.5, 0.001)
+            assert close(h.normal.y, 1.0, 0.001)
+        }
+        .None => { assert false }
+    }
+}
+
+test "sphere, capsule and AABB overlap queries" {
+    assert blood_physics.sphere_overlap(blood_math.Vec3.ZERO, 1.0, blood_math.Vec3.new(1.5, 0.0, 0.0), 0.5)
+    assert !blood_physics.sphere_overlap(blood_math.Vec3.ZERO, 1.0, blood_math.Vec3.new(1.6, 0.0, 0.0), 0.5)
+    let box = blood_math.Aabb.from_center_half_extents(blood_math.Vec3.ZERO, blood_math.Vec3.splat(1.0))
+    assert blood_physics.sphere_aabb_overlap(blood_math.Vec3.new(1.4, 0.0, 0.0), 0.5, box)
+    assert !blood_physics.sphere_aabb_overlap(blood_math.Vec3.new(1.6, 0.0, 0.0), 0.5, box)
+    let ca = blood_math.Vec3.new(0.0, -1.0, 0.0)
+    let cb = blood_math.Vec3.new(0.0, 1.0, 0.0)
+    assert blood_physics.sphere_capsule_overlap(blood_math.Vec3.new(0.8, 0.0, 0.0), 0.3, ca, cb, 0.5)
+    assert !blood_physics.sphere_capsule_overlap(blood_math.Vec3.new(1.0, 0.0, 0.0), 0.3, ca, cb, 0.5)
+    assert blood_physics.capsule_overlap(ca, cb, 0.5, blood_math.Vec3.new(1.0, 0.0, 0.0), blood_math.Vec3.new(2.0, 0.0, 0.0), 0.5)
+    assert !blood_physics.capsule_overlap(ca, cb, 0.5, blood_math.Vec3.new(1.1, 0.0, 0.0), blood_math.Vec3.new(2.0, 0.0, 0.0), 0.5)
+}
+
+test "swept AABB reports first impact and ignores far boxes" {
+    let mover = blood_math.Aabb.from_center_half_extents(blood_math.Vec3.ZERO, blood_math.Vec3.splat(0.5))
+    let wall = blood_math.Aabb.from_center_half_extents(blood_math.Vec3.new(2.5, 0.0, 0.0), blood_math.Vec3.new(0.5, 2.0, 2.0))
+    let s = blood_physics.sweep_aabb(mover, blood_math.Vec3.new(10.0, 0.0, 0.0), wall, 1.0)
+    assert s.hit
+    assert close(s.time, 0.15, 0.0001)
+    assert close(s.normal.x, -1.0, 0.001)
+    let up = blood_physics.sweep_aabb(mover, blood_math.Vec3.new(0.0, 10.0, 0.0), wall, 1.0)
+    assert !up.hit
+}
+
+test "ECS body falls under gravity, lands on the floor and reports grounded" {
+    let statics = blood_physics.StaticWorld.new()
+    let _ = statics.add_box(blood_math.Aabb.from_center_half_extents(blood_math.Vec3.new(0.0, -0.5, 0.0), blood_math.Vec3.new(20.0, 0.5, 20.0)))
+    let w = blood_ecs.World.new()
+    let half = blood_math.Vec3.splat(0.5)
+    let start = blood_math.Vec3.new(0.0, 3.0, 0.0)
+    let e = w.spawn_tvb(
+        blood_ecs.Transform.at(start),
+        blood_ecs.Velocity.from_linear(blood_math.Vec3.new(2.0, 0.0, 0.0)),
+        blood_ecs.Bounds.at(start, half),
+    )
+    let cfg = blood_physics.PhysicsConfig {}
+    // Two seconds: body lands and stops falling, keeps moving in X.
+    let stats = blood_physics.step_ecs(mut w, statics, 2.0, cfg)
+    assert stats.substeps == 120u64
+    assert stats.bodies == 120u64
+    let t = w.get_transform(e) ?? blood_ecs.Transform {}
+    let v = w.get_velocity(e) ?? blood_ecs.Velocity {}
+    let b = w.get_bounds(e) ?? blood_ecs.Bounds {}
+    assert close(t.position.y, 0.5 + cfg.skin, 0.01)
+    assert t.position.y >= 0.5
+    assert v.linear.y == 0.0f32
+    assert t.position.x > 3.0
+    assert blood_physics.is_grounded(t.position, b.half_extents, statics, cfg.ground_probe)
+    assert close(b.aabb.min.y, t.position.y - 0.5, 0.001)
+}
+
+test "ECS body slides along a wall and blocks on the wall face" {
+    let statics = blood_physics.StaticWorld.new()
+    // Wall at x = 2..3, floor at y = 0.
+    let _ = statics.add_box(blood_math.Aabb.from_center_half_extents(blood_math.Vec3.new(2.5, 1.0, 0.0), blood_math.Vec3.new(0.5, 1.0, 5.0)))
+    let _ = statics.add_box(blood_math.Aabb.from_center_half_extents(blood_math.Vec3.new(0.0, -0.5, 0.0), blood_math.Vec3.new(5.0, 0.5, 5.0)))
+    let w = blood_ecs.World.new()
+    let half = blood_math.Vec3.splat(0.5)
+    let start = blood_math.Vec3.new(0.0, 0.5 + 0.001, 0.0)
+    let e = w.spawn_tvb(
+        blood_ecs.Transform.at(start),
+        blood_ecs.Velocity.from_linear(blood_math.Vec3.new(6.0, 0.0, 3.0)),
+        blood_ecs.Bounds.at(start, half),
+    )
+    let cfg = blood_physics.PhysicsConfig { gravity: blood_math.Vec3.ZERO, fixed_dt: 0.016666668 }
+    let _ = blood_physics.step_ecs(mut w, statics, 1.0, cfg)
+    let t = w.get_transform(e) ?? blood_ecs.Transform {}
+    // Wall face at x = 2, body half 0.5 -> center stops at 1.5 - skin.
+    assert t.position.x <= 1.5
+    assert t.position.x > 1.45
+    // Still slides along Z.
+    assert t.position.z > 2.0
+}
+
+test "fast ECS body does not tunnel through a thin wall" {
+    let statics = blood_physics.StaticWorld.new()
+    let _ = statics.add_box(blood_math.Aabb.from_center_half_extents(blood_math.Vec3.new(1.025, 0.0, 0.0), blood_math.Vec3.new(0.025, 2.0, 2.0)))
+    let w = blood_ecs.World.new()
+    let half = blood_math.Vec3.splat(0.5)
+    let start = blood_math.Vec3.new(0.0, 0.0, 0.0)
+    let e = w.spawn_tvb(
+        blood_ecs.Transform.at(start),
+        blood_ecs.Velocity.from_linear(blood_math.Vec3.new(1000.0, 0.0, 0.0)),
+        blood_ecs.Bounds.at(start, half),
+    )
+    let cfg = blood_physics.PhysicsConfig { gravity: blood_math.Vec3.ZERO, fixed_dt: 0.016666668 }
+    let _ = blood_physics.step_ecs_fixed(mut w, statics, 0.016666668, cfg)
+    let t = w.get_transform(e) ?? blood_ecs.Transform {}
+    assert t.position.x <= 0.5
+    assert t.position.x > 0.45
+}

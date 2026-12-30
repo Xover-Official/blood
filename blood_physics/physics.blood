@@ -1,0 +1,574 @@
+/// `blood_physics`: pure-Blood collision math for 3D characters.
+///
+/// - Ray casts against AABB, sphere and capsule.
+/// - Sphere, capsule and AABB overlap tests.
+/// - Swept-AABB motion with wall/floor sliding and zero tunneling.
+/// - Fixed-substep `step_ecs` over `blood_ecs` Transform + Velocity + Bounds entities.
+namespace blood_physics
+
+@derive(Copy, Eq)
+pub struct Ray {
+    pub origin: blood_math.Vec3 = blood_math.Vec3.ZERO,
+    pub dir: blood_math.Vec3 = blood_math.Vec3.new(0.0, 0.0, -1.0),
+    pub t_min: f32 = 0.0,
+    pub t_max: f32 = 1.0e9,
+}
+
+/// Builds a ray with a normalized direction.
+pub fn Ray.new(origin: blood_math.Vec3, dir: blood_math.Vec3) -> Ray {
+    let n = dir.try_normalize() ?? blood_math.Vec3.new(0.0, 0.0, -1.0)
+    Ray { origin, dir: n, t_min: 0.0, t_max: 1.0e9 }
+}
+
+@derive(Copy, Eq)
+pub struct RayHit {
+    pub t: f32 = 0.0,
+    pub point: blood_math.Vec3 = blood_math.Vec3.ZERO,
+    pub normal: blood_math.Vec3 = blood_math.Vec3.ZERO,
+}
+
+@derive(Copy, Eq)
+pub struct Sweep {
+    pub hit: bool = false,
+    /// Fraction of the displacement in `[0, 1]`.
+    pub time: f32 = 0.0,
+    pub normal: blood_math.Vec3 = blood_math.Vec3.ZERO,
+}
+
+@derive(Copy, Eq)
+pub struct MoveResult {
+    pub position: blood_math.Vec3 = blood_math.Vec3.ZERO,
+    pub velocity: blood_math.Vec3 = blood_math.Vec3.ZERO,
+    pub grounded: bool = false,
+    pub hits: u32 = 0u32,
+}
+
+@derive(Copy, Eq)
+pub struct PhysicsConfig {
+    pub gravity: blood_math.Vec3 = blood_math.Vec3.new(0.0, -9.81, 0.0),
+    pub fixed_dt: f32 = 0.016666668,
+    pub max_substeps: u64 = 240u64,
+    pub skin: f32 = 0.001,
+    pub ground_probe: f32 = 0.02,
+    pub max_slide_iterations: u32 = 4u32,
+}
+
+@derive(Copy, Eq)
+pub struct StepStats {
+    pub substeps: u64 = 0u64,
+    pub bodies: u64 = 0u64,
+    pub grounded: u64 = 0u64,
+    pub hits: u64 = 0u64,
+}
+
+/// A set of static AABB obstacles.
+pub struct StaticWorld {
+    pub boxes: Vec<blood_math.Aabb> = [],
+}
+
+pub fn StaticWorld.new() -> StaticWorld {
+    StaticWorld {}
+}
+
+pub fn StaticWorld.add_box(mut w: StaticWorld, aabb: blood_math.Aabb) -> u64 {
+    w.boxes.push(aabb)
+    w.boxes.len() - 1u64
+}
+
+pub fn StaticWorld.box_count(w: StaticWorld) -> u64 {
+    w.boxes.len()
+}
+
+// ---------------------------------------------------------------------------
+// Ray casts
+// ---------------------------------------------------------------------------
+
+/// Ray vs axis-aligned box (slab method). A ray that starts inside returns t = t_min
+/// with a normal opposite to the ray direction.
+pub fn raycast_aabb(ray: Ray, box: blood_math.Aabb) -> Option<RayHit> {
+    let origin = [ray.origin.x, ray.origin.y, ray.origin.z]
+    let dir = [ray.dir.x, ray.dir.y, ray.dir.z]
+    let bmin = [box.min.x, box.min.y, box.min.z]
+    let bmax = [box.max.x, box.max.y, box.max.z]
+    let tn = ray.t_min
+    let tf = ray.t_max
+    let axis = 0u64
+    let sign = 0.0f32
+    let ok = true
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let o = origin[i]
+        let d = dir[i]
+        if d.abs() < 1.0e-8 {
+            if o < bmin[i] || o > bmax[i] {
+                ok = false
+            }
+        } else {
+            let inv = 1.0 / d
+            let ta = (bmin[i] - o) * inv
+            let tb = (bmax[i] - o) * inv
+            let t1 = std.f32.min(ta, tb)
+            let t2 = std.f32.max(ta, tb)
+            let s = if d > 0.0 { -1.0f32 } else { 1.0f32 }
+            if t1 > tn {
+                tn = t1
+                axis = i
+                sign = s
+            }
+            if t2 < tf {
+                tf = t2
+            }
+            if tn > tf {
+                ok = false
+            }
+        }
+        i += 1u64
+    }
+    if !ok || tn > ray.t_max || tf < ray.t_min {
+        return .None
+    }
+    let t = if tn < ray.t_min { ray.t_min } else { tn }
+    if sign == 0.0f32 {
+        let n = ray.dir.neg()
+        return .Some(RayHit { t, point: ray.origin.add(ray.dir.scale(t)), normal: n })
+    }
+    let n = if axis == 0u64 {
+        blood_math.Vec3.new(sign, 0.0, 0.0)
+    } else if axis == 1u64 {
+        blood_math.Vec3.new(0.0, sign, 0.0)
+    } else {
+        blood_math.Vec3.new(0.0, 0.0, sign)
+    }
+    .Some(RayHit { t, point: ray.origin.add(ray.dir.scale(t)), normal: n })
+}
+
+/// Ray vs sphere.
+pub fn raycast_sphere(ray: Ray, center: blood_math.Vec3, radius: f32) -> Option<RayHit> {
+    if radius <= 0.0 {
+        return .None
+    }
+    let oc = ray.origin.sub(center)
+    let b = blood_math.Vec3.dot(oc, ray.dir)
+    let c = blood_math.Vec3.dot(oc, oc) - radius * radius
+    if c > 0.0 && b > 0.0 {
+        return .None
+    }
+    let disc = b * b - c
+    if disc < 0.0 {
+        return .None
+    }
+    let sq = disc.sqrt()
+    let t = -b - sq
+    if t < ray.t_min {
+        t = -b + sq
+    }
+    if t < ray.t_min || t > ray.t_max {
+        return .None
+    }
+    let p = ray.origin.add(ray.dir.scale(t))
+    let n = p.sub(center).try_normalize() ?? ray.dir.neg()
+    .Some(RayHit { t, point: p, normal: n })
+}
+
+/// Ray vs capsule (segment `a`-`b` with radius). Checks the two end spheres and
+/// the finite cylinder around the segment, and returns the nearest hit.
+pub fn raycast_capsule(ray: Ray, a: blood_math.Vec3, b: blood_math.Vec3, radius: f32) -> Option<RayHit> {
+    if radius <= 0.0 {
+        return .None
+    }
+    let best = RayHit { t: 1.0e30f32, point: blood_math.Vec3.ZERO, normal: blood_math.Vec3.ZERO }
+    let found = false
+    if raycast_sphere(ray, a, radius) is .Some(h) {
+        if h.t < best.t && h.t >= ray.t_min && h.t <= ray.t_max {
+            best = h
+            found = true
+        }
+    }
+    if raycast_sphere(ray, b, radius) is .Some(h) {
+        if h.t < best.t && h.t >= ray.t_min && h.t <= ray.t_max {
+            best = h
+            found = true
+        }
+    }
+    let ba = b.sub(a)
+    let baba = blood_math.Vec3.dot(ba, ba)
+    if baba > 1.0e-10 {
+        let oa = ray.origin.sub(a)
+        let d = ray.dir
+        let oaba = blood_math.Vec3.dot(oa, ba)
+        let dba = blood_math.Vec3.dot(d, ba)
+        let oada = blood_math.Vec3.dot(oa, d)
+        let oaoa = blood_math.Vec3.dot(oa, oa)
+        let a_coef = 1.0 - (dba * dba) / baba
+        if a_coef > 1.0e-8 {
+            let b_coef = 2.0 * (oada - (oaba * dba) / baba)
+            let c_coef = oaoa - (oaba * oaba) / baba - radius * radius
+            let disc = b_coef * b_coef - 4.0 * a_coef * c_coef
+            if disc >= 0.0 {
+                let sq = disc.sqrt()
+                let r0 = (-b_coef - sq) / (2.0 * a_coef)
+                let r1 = (-b_coef + sq) / (2.0 * a_coef)
+                let roots = [r0, r1]
+                let k: u64 = 0u64
+                while k < 2u64 {
+                    let t = roots[k]
+                    if t >= ray.t_min && t <= ray.t_max && t < best.t {
+                        let p = ray.origin.add(d.scale(t))
+                        let s = blood_math.Vec3.dot(p.sub(a), ba) / baba
+                        if s >= 0.0 && s <= 1.0 {
+                            let axis_p = a.add(ba.scale(s))
+                            let n = p.sub(axis_p).try_normalize() ?? d.neg()
+                            best = RayHit { t, point: p, normal: n }
+                            found = true
+                        }
+                    }
+                    k += 1u64
+                }
+            }
+        }
+    }
+    if found { .Some(best) } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Overlap tests
+// ---------------------------------------------------------------------------
+
+pub fn sphere_overlap(center_a: blood_math.Vec3, radius_a: f32, center_b: blood_math.Vec3, radius_b: f32) -> bool {
+    let r = radius_a + radius_b
+    blood_math.Vec3.distance_sq(center_a, center_b) <= r * r
+}
+
+/// Closest point on segment `a`-`b` to `p`.
+pub fn closest_point_on_segment(p: blood_math.Vec3, a: blood_math.Vec3, b: blood_math.Vec3) -> blood_math.Vec3 {
+    let ab = b.sub(a)
+    let len_sq = blood_math.Vec3.dot(ab, ab)
+    if len_sq < 1.0e-12 { return a }
+    let t = blood_math.Vec3.dot(p.sub(a), ab) / len_sq
+    let c = std.f32.max(0.0, std.f32.min(1.0, t))
+    a.add(ab.scale(c))
+}
+
+pub fn sphere_aabb_overlap(center: blood_math.Vec3, radius: f32, aabb: blood_math.Aabb) -> bool {
+    let cx = std.f32.max(aabb.min.x, std.f32.min(aabb.max.x, center.x))
+    let cy = std.f32.max(aabb.min.y, std.f32.min(aabb.max.y, center.y))
+    let cz = std.f32.max(aabb.min.z, std.f32.min(aabb.max.z, center.z))
+    let dx = center.x - cx
+    let dy = center.y - cy
+    let dz = center.z - cz
+    dx * dx + dy * dy + dz * dz <= radius * radius
+}
+
+pub fn sphere_capsule_overlap(center: blood_math.Vec3, radius: f32, a: blood_math.Vec3, b: blood_math.Vec3, cap_radius: f32) -> bool {
+    let c = closest_point_on_segment(center, a, b)
+    sphere_overlap(center, radius, c, cap_radius)
+}
+
+/// Closest points between segments `p1`-`q1` and `p2`-`q2`, returned as `[p, q]`.
+pub fn closest_points_segments(
+    p1: blood_math.Vec3,
+    q1: blood_math.Vec3,
+    p2: blood_math.Vec3,
+    q2: blood_math.Vec3,
+) -> [blood_math.Vec3; 2] {
+    let d1 = q1.sub(p1)
+    let d2 = q2.sub(p2)
+    let r = p1.sub(p2)
+    let a = blood_math.Vec3.dot(d1, d1)
+    let e = blood_math.Vec3.dot(d2, d2)
+    let f = blood_math.Vec3.dot(d2, r)
+    if a <= 1.0e-10 && e <= 1.0e-10 {
+        return [p1, p2]
+    }
+    if a <= 1.0e-10 {
+        let s = std.f32.max(0.0, std.f32.min(1.0, f / e))
+        return [p1, p2.add(d2.scale(s))]
+    }
+    let c = blood_math.Vec3.dot(d1, r)
+    if e <= 1.0e-10 {
+        let t = std.f32.max(0.0, std.f32.min(1.0, -c / a))
+        return [p1.add(d1.scale(t)), p2]
+    }
+    let b = blood_math.Vec3.dot(d1, d2)
+    let denom = a * e - b * b
+    let s = if denom > 1.0e-10 {
+        std.f32.max(0.0, std.f32.min(1.0, (b * f - c * e) / denom))
+    } else {
+        0.0f32
+    }
+    let t = (b * s + f) / e
+    if t < 0.0 {
+        t = 0.0
+        s = std.f32.max(0.0, std.f32.min(1.0, -c / a))
+    } else if t > 1.0 {
+        t = 1.0
+        s = std.f32.max(0.0, std.f32.min(1.0, (b - c) / a))
+    }
+    [p1.add(d1.scale(s)), p2.add(d2.scale(t))]
+}
+
+pub fn capsule_overlap(
+    a0: blood_math.Vec3,
+    b0: blood_math.Vec3,
+    r0: f32,
+    a1: blood_math.Vec3,
+    b1: blood_math.Vec3,
+    r1: f32,
+) -> bool {
+    let pts = closest_points_segments(a0, b0, a1, b1)
+    let rr = r0 + r1
+    blood_math.Vec3.distance_sq(pts[0], pts[1]) <= rr * rr
+}
+
+// ---------------------------------------------------------------------------
+// Swept AABB
+// ---------------------------------------------------------------------------
+
+/// Sweeps `mover` by displacement `delta` (not velocity) against `obstacle`.
+/// Returns the first time of impact in `[0, 1]` and the surface normal.
+/// A mover that starts overlapping is pushed out along the smallest penetration axis
+/// with `time = 0`.
+pub fn sweep_aabb_delta(mover: blood_math.Aabb, delta: blood_math.Vec3, obstacle: blood_math.Aabb) -> Sweep {
+    let c = blood_math.Aabb.center(mover)
+    let he = blood_math.Aabb.half_extents(mover)
+    let origin = [c.x, c.y, c.z]
+    let dir = [delta.x, delta.y, delta.z]
+    let bmin = [obstacle.min.x - he.x, obstacle.min.y - he.y, obstacle.min.z - he.z]
+    let bmax = [obstacle.max.x + he.x, obstacle.max.y + he.y, obstacle.max.z + he.z]
+    let tn = 0.0f32
+    let tf = 1.0f32
+    let axis = 0u64
+    let sign = 0.0f32
+    let ok = true
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let o = origin[i]
+        let d = dir[i]
+        if d.abs() < 1.0e-9 {
+            if o < bmin[i] || o > bmax[i] {
+                ok = false
+            }
+        } else {
+            let inv = 1.0 / d
+            let ta = (bmin[i] - o) * inv
+            let tb = (bmax[i] - o) * inv
+            let t1 = std.f32.min(ta, tb)
+            let t2 = std.f32.max(ta, tb)
+            let s = if d > 0.0 { -1.0f32 } else { 1.0f32 }
+            if t1 > tn {
+                tn = t1
+                axis = i
+                sign = s
+            }
+            if t2 < tf {
+                tf = t2
+            }
+            if tn > tf {
+                ok = false
+            }
+        }
+        i += 1u64
+    }
+    if !ok || tn > 1.0 || tf < 0.0 {
+        return Sweep {}
+    }
+    if sign == 0.0f32 {
+        // Starting inside the expanded obstacle: push out on the least-penetration axis.
+        let cx = [c.x, c.y, c.z]
+        let ex = [he.x, he.y, he.z]
+        let omin = [obstacle.min.x, obstacle.min.y, obstacle.min.z]
+        let omax = [obstacle.max.x, obstacle.max.y, obstacle.max.z]
+        let min_pen = 1.0e30f32
+        let pen_axis = 0u64
+        let pen_sign = 1.0f32
+        let k: u64 = 0u64
+        while k < 3u64 {
+            let lo = cx[k] - (omin[k] - ex[k])
+            let hi = (omax[k] + ex[k]) - cx[k]
+            if lo < hi {
+                if lo < min_pen {
+                    min_pen = lo
+                    pen_axis = k
+                    pen_sign = -1.0f32
+                }
+            } else {
+                if hi < min_pen {
+                    min_pen = hi
+                    pen_axis = k
+                    pen_sign = 1.0f32
+                }
+            }
+            k += 1u64
+        }
+        let n = if pen_axis == 0u64 {
+            blood_math.Vec3.new(pen_sign, 0.0, 0.0)
+        } else if pen_axis == 1u64 {
+            blood_math.Vec3.new(0.0, pen_sign, 0.0)
+        } else {
+            blood_math.Vec3.new(0.0, 0.0, pen_sign)
+        }
+        return Sweep { hit: true, time: 0.0, normal: n }
+    }
+    let n = if axis == 0u64 {
+        blood_math.Vec3.new(sign, 0.0, 0.0)
+    } else if axis == 1u64 {
+        blood_math.Vec3.new(0.0, sign, 0.0)
+    } else {
+        blood_math.Vec3.new(0.0, 0.0, sign)
+    }
+    Sweep { hit: true, time: tn, normal: n }
+}
+
+/// Sweeps `mover` with `velocity` over `dt` against one obstacle (time in `[0, 1]`).
+pub fn sweep_aabb(mover: blood_math.Aabb, velocity: blood_math.Vec3, obstacle: blood_math.Aabb, dt: f32) -> Sweep {
+    sweep_aabb_delta(mover, velocity.scale(dt), obstacle)
+}
+
+/// True when the body is resting on or within `probe` above a static box.
+pub fn is_grounded(position: blood_math.Vec3, half_extents: blood_math.Vec3, statics: StaticWorld, probe: f32) -> bool {
+    let lowered = blood_math.Aabb.from_center_half_extents(
+        blood_math.Vec3.new(position.x, position.y - probe * 0.5, position.z),
+        blood_math.Vec3.new(half_extents.x, half_extents.y + probe * 0.5, half_extents.z),
+    )
+    for b in statics.boxes {
+        if lowered.intersects(b) {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Swept motion with sliding
+// ---------------------------------------------------------------------------
+
+/// Moves an AABB body by `velocity * dt` against static boxes with sweep-and-slide.
+/// Removes velocity into surfaces and checks ground contact at the final position.
+pub fn move_and_slide(
+    position: blood_math.Vec3,
+    half_extents: blood_math.Vec3,
+    velocity: blood_math.Vec3,
+    statics: StaticWorld,
+    dt: f32,
+    cfg: PhysicsConfig,
+) -> MoveResult {
+    let pos = position
+    let vel = velocity
+    let hits = 0u32
+    let grounded = false
+    let remaining = if dt > 0.0 { dt } else { 0.0f32 }
+    let iter = 0u32
+    while iter < cfg.max_slide_iterations && remaining > 1.0e-7 && statics.boxes.len() > 0u64 {
+        let delta = vel.scale(remaining)
+        if delta.length_sq() < 1.0e-16 {
+            remaining = 0.0f32
+        } else {
+            let mover = blood_math.Aabb.from_center_half_extents(pos, half_extents)
+            let nearest_t = 2.0f32
+            let nearest_n = blood_math.Vec3.ZERO
+            let found = false
+            for b in statics.boxes {
+                let s = sweep_aabb_delta(mover, delta, b)
+                if s.hit && s.time < nearest_t {
+                    nearest_t = s.time
+                    nearest_n = s.normal
+                    found = true
+                }
+            }
+            if !found {
+                pos = pos.add(delta)
+                remaining = 0.0f32
+            } else {
+                hits += 1u32
+                let travel = if nearest_t > 0.0 { nearest_t } else { 0.0f32 }
+                pos = pos.add(delta.scale(travel))
+                pos = pos.add(nearest_n.scale(cfg.skin))
+                if nearest_n.y > 0.5f32 {
+                    grounded = true
+                }
+                let vn = blood_math.Vec3.dot(vel, nearest_n)
+                if vn < 0.0 {
+                    vel = vel.sub(nearest_n.scale(vn))
+                }
+                let left = delta.scale(1.0 - travel)
+                let dn = blood_math.Vec3.dot(left, nearest_n)
+                let left2 = if dn < 0.0 { left.sub(nearest_n.scale(dn)) } else { left }
+                let rem = remaining * (1.0 - travel)
+                if rem > 1.0e-8 {
+                    vel = left2.scale(1.0 / rem)
+                } else {
+                    remaining = 0.0f32
+                }
+                remaining = rem
+            }
+        }
+        iter += 1u32
+    }
+    let on_ground = grounded || is_grounded(pos, half_extents, statics, cfg.ground_probe)
+    if on_ground && vel.y < 0.0 {
+        vel = blood_math.Vec3.new(vel.x, 0.0, vel.z)
+    }
+    MoveResult { position: pos, velocity: vel, grounded: on_ground, hits }
+}
+
+// ---------------------------------------------------------------------------
+// ECS integration
+// ---------------------------------------------------------------------------
+
+/// One fixed substep over every `Transform + Velocity + Bounds` archetype.
+/// `Transform.position` is the body center; `Bounds.half_extents` is the collision
+/// half size and `Bounds.aabb` is updated after each move.
+pub fn step_ecs_fixed(mut world: blood_ecs.World, statics: StaticWorld, h: f32, cfg: PhysicsConfig) -> StepStats {
+    let stats = StepStats {}
+    if h <= 0.0 { return stats }
+    let need = blood_ecs.COMP_TRANSFORM | blood_ecs.COMP_VELOCITY | blood_ecs.COMP_BOUNDS
+    let arches = blood_ecs.World.archetypes(mut world)
+    for ai in 0..arches.len() {
+        if (arches[ai].signature & need) == need {
+            let n = arches[ai].entity_count()
+            for i in 0..n {
+                if arches[ai].transform_at(i) is .Some(t0) {
+                    if arches[ai].velocity_at(i) is .Some(v0) {
+                        if arches[ai].bounds_at(i) is .Some(b0) {
+                            let t = t0
+                            let v = v0
+                            let b = b0
+                            let vel = v.linear.add(cfg.gravity.scale(h))
+                            let res = move_and_slide(t.position, b.half_extents, vel, statics, h, cfg)
+                            t.position = res.position
+                            v.linear = res.velocity
+                            b.aabb = blood_math.Aabb.from_center_half_extents(res.position, b.half_extents)
+                            let _ = arches[ai].set_transform_at(i, t)
+                            let _ = arches[ai].set_velocity_at(i, v)
+                            let _ = arches[ai].set_bounds_at(i, b)
+                            stats.bodies += 1u64
+                            if res.grounded { stats.grounded += 1u64 }
+                            stats.hits += res.hits.to_u64()
+                        }
+                    }
+                }
+            }
+        }
+    }
+    stats.substeps = 1u64
+    stats
+}
+
+/// Advances the ECS world by `dt` seconds in fixed substeps no larger than
+/// `cfg.fixed_dt`. Gravity is applied each substep and all movement is swept, so a
+/// fast body never tunnels through a static box.
+pub fn step_ecs(mut world: blood_ecs.World, statics: StaticWorld, dt: f32, cfg: PhysicsConfig) -> StepStats {
+    let total = StepStats {}
+    if dt <= 0.0 || cfg.fixed_dt <= 0.0 { return total }
+    let remaining = dt
+    while remaining > 1.0e-5 && total.substeps < cfg.max_substeps {
+        let h = if remaining < cfg.fixed_dt { remaining } else { cfg.fixed_dt }
+        let one = step_ecs_fixed(mut world, statics, h, cfg)
+        total.substeps += 1u64
+        total.bodies += one.bodies
+        total.grounded += one.grounded
+        total.hits += one.hits
+        remaining -= h
+    }
+    total
+}

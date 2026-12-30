@@ -27,7 +27,15 @@
 - **Skeletal animation on the GPU** — `JOINTS_0` / `WEIGHTS_0` and node
   hierarchies feed linear-blend skinning in the vertex and resolve shaders.
   `Scene.update_animation` samples a clip (translation, rotation, scale) and
-  uploads joint matrices for the next frame.
+  uploads joint matrices for the next frame. Culling spheres follow the animated
+  joint matrices so moving skinned characters are not culled early.
+- **Directional shadow map (`blood_render`)** — a single-cascade 1024x1024
+  `Depth32Float` shadow map rendered depth-only before the main pass, sampled
+  with 3x3 PCF in both the forward and visibility resolve shaders.
+  `Renderer.set_shadow(r, light_vp, bias, strength)` enables it.
+- **Physics (`blood_physics`)** — pure-Blood AABB, sphere and capsule raycasts,
+  overlap tests, swept-AABB sliding collision (no tunneling), ground checks and
+  fixed-timestep ECS stepping with gravity.
 - **Two render paths (`blood_render`)**
   - **Phase A — Forward:** instanced Cook-Torrance PBR draws with one directional
     light, packed 2D-array textures, and one shared material bind group.
@@ -48,6 +56,7 @@
 blood_math/          Vec2/3/4, Quat, Mat4, Aabb, Plane, Frustum       (pure Blood)
 blood_ecs/           archetype World, Transform/Velocity/Bounds       (pure Blood)
 blood_gltf/          .glb / glTF 2.0 binary loader                    (pure Blood)
+blood_physics/       raycasts, overlaps, swept AABB, ECS stepping     (pure Blood)
 blood_render/        wgpu-native renderer, scene upload, WGSL shaders (Blood + C)
 blood_render_demo/   windowed viewer + headless image/turntable export
 docs/media/          README images and animation frames
@@ -91,7 +100,7 @@ Run these commands from the repository root.
 ```sh
 export BLOOD_CC="$PWD/wgpu-clang"
 
-# Typecheck and run the whole workspace (47 tests: math, ECS, glTF, render)
+# Typecheck and run the whole workspace (55 tests: math, ECS, glTF, physics, render)
 blood check
 blood test
 
@@ -116,15 +125,16 @@ demo: mode=RenderMode.Visibility visible_instances=25 triangles=300
 
 ## Use the packages in your own project
 
-The workspace packages can be fetched from this repository at tag `v0.2.0`.
+The workspace packages can be fetched from this repository at tag `v0.3.0`.
 `blood pkg add` resolves the sibling packages (`blood_math`, `blood_ecs`,
-`blood_gltf`) automatically from the same tag.
+`blood_gltf`, `blood_physics`) automatically from the same tag.
 
 ```sh
-blood pkg add github:Xover-Official/blood@v0.2.0 --path blood_math
-blood pkg add github:Xover-Official/blood@v0.2.0 --path blood_ecs
-blood pkg add github:Xover-Official/blood@v0.2.0 --path blood_gltf
-blood pkg add github:Xover-Official/blood@v0.2.0 --path blood_render --allow-ffi
+blood pkg add github:Xover-Official/blood@v0.3.0 --path blood_math
+blood pkg add github:Xover-Official/blood@v0.3.0 --path blood_ecs
+blood pkg add github:Xover-Official/blood@v0.3.0 --path blood_gltf
+blood pkg add github:Xover-Official/blood@v0.3.0 --path blood_physics
+blood pkg add github:Xover-Official/blood@v0.3.0 --path blood_render --allow-ffi
 ```
 
 `blood_render` compiles native C and links `wgpu_native` and `xcb`, so it needs
@@ -232,8 +242,12 @@ Full signatures, invariants and code patterns for AI agents are in
 - **`blood_gltf`** — `load_glb(bytes) -> GlbModel fails { GlbError }` with
   `GlbMesh`, `GlbMaterial`, `GlbInstance`, `GlbSkin`, `GlbAnimation`,
   `GlbNode`, `GlbRig`, `rig_skin_matrices`, `rig_animation_duration`.
+- **`blood_physics`** — `Ray`, `RayHit`, `Sweep`, `MoveResult`, `PhysicsConfig`,
+  `StepStats`, `StaticWorld`; `raycast_aabb/sphere/capsule`, overlap tests,
+  `sweep_aabb_delta`, `sweep_aabb`, `is_grounded`, `move_and_slide`,
+  `step_ecs_fixed`, `step_ecs`.
 - **`blood_render`** — `Renderer` (`open`, `open_headless`, `close`, `resize`,
-  `poll`, `width`, `height`, `set_camera`, `render`, `read_pixels`,
+  `poll`, `width`, `height`, `set_camera`, `set_shadow`, `render`, `read_pixels`,
   `debug_visible`, `set_joint_matrices`), `RenderMode.{Forward, Visibility}`,
   `Scene` (`new`, `add_model`, `add_model_geometry`, `add_instance`,
   `add_ecs`, `upload`, `update_animation`, `animation_duration`, `rig_count`).
@@ -241,8 +255,8 @@ Full signatures, invariants and code patterns for AI agents are in
 ## Testing and CI
 
 - `blood check` typechecks the workspace.
-- `blood test` runs 47 tests: 17 `blood_math`, 21 `blood_ecs`, 1 `blood_gltf`,
-  8 `blood_render` (including GPU renders on headless Vulkan).
+- `blood test` runs 55 tests: 17 `blood_math`, 21 `blood_ecs`, 1 `blood_gltf`,
+  6 `blood_physics`, 10 `blood_render` (including GPU renders on headless Vulkan).
 - `.github/workflows/ci.yml` installs Blood 0.0.27, Clang 19, XCB headers,
   wgpu-native v29 and lavapipe on Ubuntu 24.04, then runs `blood check`,
   `blood test` (with `BLOOD_NO_VERDICT_CACHE=1`) and a headless demo render.
@@ -256,9 +270,10 @@ Full signatures, invariants and code patterns for AI agents are in
 | `blood_gltf` `.glb` meshes, PBR, textures, skins, animations | ✅ tested |
 | Forward instanced PBR renderer | ✅ tested headless + windowed path compiles |
 | GPU frustum culling + indirect draws + visibility buffer | ✅ tested |
-| GPU skeletal skinning and animation playback | ✅ tested (4 weights/vertex, TRS clips) |
-| Shadow maps and image-based lighting | ⬜ not yet |
-| `blood_physics` (swept AABB, raycast) | ⬜ planned |
+| GPU skeletal skinning and animation playback | ✅ tested (4 weights/vertex, TRS clips, dynamic bounds) |
+| Single-cascade directional shadow map (3x3 PCF) | ✅ tested headless |
+| Image-based lighting | ⬜ not yet |
+| `blood_physics` raycasts, overlaps, swept AABB, ECS stepping | ✅ tested |
 | `blood_audio` (miniaudio wrapper) | ⬜ planned |
 | Playable showcase game | ⬜ planned |
 
@@ -269,7 +284,10 @@ Full signatures, invariants and code patterns for AI agents are in
 - Skinning supports up to 4 joint influences per vertex and LINEAR / STEP keys
   (CUBICSPLINE is sampled through its key values, tangents are ignored).
 - Skinned instances use identity model matrices; joint matrices carry world
-  placement. The culling sphere stays at the rest mesh bounds.
+  placement. `Scene.update_animation` recomputes a conservative world-space
+  culling sphere from the joint matrices and the rest mesh bounds.
+- Shadows use one 1024x1024 orthographic cascade with 3x3 PCF and a fixed depth
+  bias; there are no cascades or per-light settings.
 - No mipmaps, no IBL, one directional light, no MSAA, single color target.
 - `blood_ecs.Bounds` uses `blood_math.Aabb` internally; GPU culling uses the
   world-space bounding sphere derived from the transform and half extents.

@@ -13,6 +13,8 @@ WGSL embedded with C23 `#embed`; no Python/JS is used at runtime.
   (joints + inverse bind matrices) and animation channels.
 - `blood_render_demo` — windowed viewer with a headless image export mode.
 - `blood_ecs` / `blood_math` — Transform/Bounds archetypes and math types.
+- `blood_physics` — pure-Blood raycasts, overlaps, swept-AABB sliding collision and
+  ECS fixed-timestep stepping.
 
 ## Build requirements
 
@@ -33,6 +35,10 @@ BLOOD_CC=$HOME/was/wgpu-clang blood run blood_render_demo -- --headless --out /t
   metallic/roughness) with layer 0 defaults, so every material uses one bind group.
 - Instances are grouped by mesh on upload; Phase A draws one `draw_indexed` per mesh
   with Cook-Torrance PBR + one directional light (no IBL, no mipmaps).
+- An optional depth-only shadow pass renders all instances into a single 1024x1024
+  `Depth32Float` map before Phase A/B using `Renderer.set_shadow(r, light_vp, bias,
+  strength)`. The forward and resolve shaders sample it with 3x3 PCF and scale the
+  direct light term. Shadows are off until `set_shadow` is called.
 
 ## Phase B (compute culling + visibility buffer)
 
@@ -68,11 +74,16 @@ BLOOD_CC=$HOME/was/wgpu-clang blood run blood_render_demo -- --headless --out /t
 animation clips. `Scene.add_model` stores the rig and assigns joint-matrix ranges
 to skinned instances; `Scene.update_animation(r, rig, anim, time)` samples the
 clip and uploads the joint matrices. Vertex and resolve shaders run linear-blend
-skinning with up to 4 influences per vertex.
+skinning with up to 4 influences per vertex. Because joint matrices carry the world
+placement, `Scene.update_animation` also recomputes each skinned instance's culling
+sphere from the joint matrices applied to the rest mesh AABB corners.
 
 ## Known limits
 
 - Window creation supports X11/XCB only (same as `pkg/ui` Linux baseline).
 - Skinning: 4 weights per vertex, LINEAR / STEP keys (CUBICSPLINE tangents ignored),
-  culling sphere stays at the rest mesh bounds, skinned instances ignore `model`.
-- No shadow maps, no mipmaps, no IBL, one directional light, no MSAA, single color target.
+  skinned instances ignore `model`; culling spheres are rebuilt from joint matrices
+  when `Scene.update_animation` runs.
+- Shadows: one 1024x1024 orthographic cascade, fixed depth/normal bias, 3x3 PCF;
+  no cascades or soft shadow filter.
+- No mipmaps, no IBL, one directional light, no MSAA, single color target.

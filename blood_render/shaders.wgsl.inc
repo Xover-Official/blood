@@ -16,6 +16,8 @@ struct Frame {
     screen: vec4<f32>,      // width, height, 1/width, 1/height
     frustum: array<vec4<f32>, 6>,
     counts: vec4<u32>,      // instance count, mesh count, mode, 0
+    shadow_vp: mat4x4<f32>,
+    shadow_params: vec4<f32>, // x = bias, y = normal bias, z = strength, w = enabled
 };
 
 // 64 bytes: four aligned vec4 lanes per vertex.
@@ -56,6 +58,7 @@ struct GpuMaterial {
 @group(0) @binding(8) var<storage, read> joint_matrices: array<mat4x4<f32>>;
 @group(0) @binding(9) var<storage, read> skin_joints: array<vec4<u32>>;
 @group(0) @binding(10) var<storage, read> skin_weights: array<vec4<f32>>;
+@group(0) @binding(11) var shadow_tex: texture_depth_2d;
 
 // Group 1 is used by the visibility-buffer resolve pass only.
 @group(1) @binding(0) var vis_tex: texture_2d<u32>;
@@ -110,6 +113,32 @@ fn world_vertex(inst: GpuInstance, vid: u32, v: GpuVertex) -> WorldVertex {
     return o;
 }
 
+const SHADOW_SIZE: f32 = 1024.0;
+
+// Single-cascade directional shadow: 3x3 PCF against the shadow depth map.
+fn shadow_factor(world_pos: vec3<f32>, geom_n: vec3<f32>, l: vec3<f32>) -> f32 {
+    if (frame.shadow_params.w <= 0.0) {
+        return 1.0;
+    }
+    let biased = world_pos + geom_n * frame.shadow_params.y + l * frame.shadow_params.x;
+    let clip = frame.shadow_vp * vec4<f32>(biased, 1.0);
+    let ndc = clip.xyz / max(clip.w, 1e-6);
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, ndc.y * 0.5 + 0.5);
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z < 0.0 || ndc.z > 1.0) {
+        return 1.0;
+    }
+    let base = vec2<i32>(floor(uv * SHADOW_SIZE));
+    var lit = 0.0;
+    for (var y = -1; y <= 1; y = y + 1) {
+        for (var x = -1; x <= 1; x = x + 1) {
+            let p = clamp(base + vec2<i32>(x, y), vec2<i32>(0), vec2<i32>(1023));
+            let d = textureLoad(shadow_tex, p, 0);
+            lit = lit + select(0.0, 1.0, ndc.z - frame.shadow_params.x <= d);
+        }
+    }
+    return mix(1.0, lit / 9.0, clamp(frame.shadow_params.z, 0.0, 1.0));
+}
+
 fn tonemap(c: vec3<f32>) -> vec3<f32> {
     let x = c * 0.7;
     return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
@@ -159,7 +188,8 @@ fn shade(material_index: u32, world_pos: vec3<f32>, n_in: vec3<f32>, uv: vec2<f3
 
     let kd = (vec3<f32>(1.0) - fresnel) * (1.0 - metallic);
     let radiance = frame.light_color.rgb * frame.light_dir.w;
-    let direct = (kd * base_color / PI + fresnel * specular) * radiance * n_dot_l;
+    let shadow = shadow_factor(world_pos, n_geom, l);
+    let direct = (kd * base_color / PI + fresnel * specular) * radiance * n_dot_l * shadow;
 
     let ao = mix(1.0, mr_sample.r, m.params.w);
     let ambient = frame.ambient.rgb * (base_color * (1.0 - metallic) + f0 * metallic * 0.5) * ao;
@@ -212,6 +242,14 @@ struct VisOut {
     @builtin(position) position: vec4<f32>,
     @location(0) @interpolate(flat) ids: vec2<u32>,
 };
+
+@vertex
+fn vs_shadow(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> @builtin(position) vec4<f32> {
+    let v = vertices[vid];
+    let inst = instances[iid];
+    let sv = world_vertex(inst, vid, v);
+    return frame.shadow_vp * vec4<f32>(sv.p, 1.0);
+}
 
 @vertex
 fn vs_vis(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> VisOut {
