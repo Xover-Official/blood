@@ -59,7 +59,7 @@ the model matrix; `Bounds` becomes the world-space culling sphere.
 # windowed: V toggles forward/visibility mode, Esc quits
 BLOOD_CC=$HOME/was/wgpu-clang blood run blood_render_demo
 # headless export (no DISPLAY needed)
-BLOOD_CC=$HOME/was/wgpu-clang blood run blood_render_demo -- --headless --out /tmp/demo.png [--forward] [--glb path]
+BLOOD_CC=$HOME/was/wgpu-clang blood run blood_render_demo -- --headless --out /tmp/demo.png [--forward] [--glb path] [--angle deg]
 ```
 
 ## Known limits

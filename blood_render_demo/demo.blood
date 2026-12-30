@@ -23,6 +23,7 @@ priv fn app() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, blood_render
     let vis_mode = true
     let out_path = ""
     let glb_path = "blood_render/assets/cube_pbr.glb"
+    let orbit_deg = 45.0
     let i = 0u64
     while i < args.len() {
         if args[i] == "--headless" {
@@ -35,6 +36,9 @@ priv fn app() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, blood_render
         } else if args[i] == "--glb" && i + 1u64 < args.len() {
             i += 1u64
             glb_path = args[i]
+        } else if args[i] == "--angle" && i + 1u64 < args.len() {
+            i += 1u64
+            orbit_deg = (std.num.parse_f64(args[i]) ?? 45.0).to_f32()
         }
         i += 1u64
     }
@@ -65,7 +69,9 @@ priv fn app() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, blood_render
     let tint: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
     let _ = scene.add_ecs(mut world, model_ref.first_mesh, tint)
 
-    let eye = blood_math.Vec3.new(7.0, 5.5, 7.5)
+    let base_eye = blood_math.Vec3.new(7.0, 5.5, 7.5)
+    let orbit = blood_math.Quat.from_rotation_y(orbit_deg * 0.017453292)
+    let eye = blood_math.Quat.mul_vec3(orbit, base_eye)
     let light_dir = blood_math.Vec3.new(0.4, 0.8, 0.5)
     let light_col = blood_math.Vec3.new(1.0, 1.0, 1.0)
     let ambient = blood_math.Vec3.new(0.15, 0.17, 0.2)
